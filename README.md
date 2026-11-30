@@ -13,32 +13,31 @@
 
 <img src="assets/icon.png" width="108" alt="MuoniumPlayer">
 
-# MuoniumPlayer
+# MuoniumPlayer（GTNH 1.7.10 非官方移植版）
 
-**把音乐装进 Minecraft。**
+**把音乐装进 Minecraft — GT: New Horizons 1.7.10 原生兼容搬运/移植版。**
 
-<sub>*A full-featured in-game music player for Minecraft — NetEase Cloud Music, QQ Music, Kugou, Qishui, YouTube Music, Bilibili, Spotify, Apple Music. Word-by-word lyrics, 3D world lyrics, radio & podcasts, ViPER audio effects, scene acoustics, gapless automix, listen-together rooms. Fabric / Forge / NeoForge, Windows / Linux / macOS / Android.*</sub>
+<sub>*Unofficial Minecraft 1.7.10 (GTNH / Java 17–26 / lwjgl3ify / UniMixins / Angelica 1.x & 2.x) compatibility port of [zihe114514/MuoniumPlayer-multiversion](https://github.com/zihe114514/MuoniumPlayer-multiversion). All original features & copyright belong to MuoniumPlayer Team (zihe114514). NetEase Cloud Music, QQ Music, Kugou, Qishui, YouTube Music, Bilibili, Spotify, Apple Music, word-by-word & 3D lyrics, ViPER effects, scene acoustics, gapless automix, listen-together rooms.*</sub>
 
-一个 Minecraft 客户端 Mod：手机音乐 App 般的播放器、逐字歌词、灵动岛、一起听房间、无缝切歌 —— 全部画在游戏里，不弹浏览器、不切窗口。<br>
-纯客户端，普通服务器**不用装任何东西**。
+基于原项目 **[zihe114514/MuoniumPlayer-multiversion](https://github.com/zihe114514/MuoniumPlayer-multiversion)**（原作者：**MuoniumPlayer Team：心事抱抱、云杉、N0ne、eyz2021**）适配的 **GTNH 1.7.10 原生兼容版**：<br>
+完整保留原版播放器、逐字/3D 歌词、灵动岛、毛玻璃界面、一起听房间与无缝切歌，兼容 **GTNH 2.8.x（Angelica 1.x）** 与 **GTNH 2.9.x（Angelica 2.x Core Profile）**；纯客户端，服务器**不用装任何东西**。
 
-[![版本](https://img.shields.io/badge/%E7%89%88%E6%9C%AC-2.7.1-e44050?style=flat-square&labelColor=2b2b33)](https://melodifymc.cc.cd/download)
-[![下载](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-melodifymc.cc.cd-e44050?style=flat-square&labelColor=2b2b33)](https://melodifymc.cc.cd/download)
-[![MC 百科](https://img.shields.io/badge/MC%E7%99%BE%E7%A7%91-class%2F30544-3d8528?style=flat-square&labelColor=2b2b33)](https://www.mcmod.cn/class/30544.html)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.20.1%20%7C%201.21.1%20%7C%201.21.10%20%7C%201.21.11%20%7C%2026.1.2%20%7C%2026.2%20%7C%2026.3-3d8528?style=flat-square&labelColor=2b2b33)](#支持的版本)
-[![加载器](https://img.shields.io/badge/%E5%8A%A0%E8%BD%BD%E5%99%A8-Fabric%20%7C%20Forge%20%7C%20NeoForge-7a4fd0?style=flat-square&labelColor=2b2b33)](#支持的版本)
-[![Java](https://img.shields.io/badge/Java-17%20%7C%2021%20%7C%2025-e08a1e?style=flat-square&labelColor=2b2b33)](#支持的版本)
-[![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android-2f7fd0?style=flat-square&labelColor=2b2b33)](#全平台)
-
-[![Stars](https://img.shields.io/github/stars/zihe114514/MuoniumPlayer-multiversion?style=flat-square&label=%E6%98%9F%E6%A0%87&labelColor=2b2b33&color=e44050)](https://github.com/zihe114514/MuoniumPlayer-multiversion/stargazers)
-[![最后提交](https://img.shields.io/github/last-commit/zihe114514/MuoniumPlayer-multiversion?style=flat-square&label=%E6%9C%80%E5%90%8E%E6%8F%90%E4%BA%A4&labelColor=2b2b33&color=606a7a)](https://github.com/zihe114514/MuoniumPlayer-multiversion/commits/main)
+[![原项目](https://img.shields.io/badge/%E5%8E%9F%E9%A1%B9%E7%9B%AE-zihe114514%2FMuoniumPlayer-e44050?style=flat-square&labelColor=2b2b33)](https://github.com/zihe114514/MuoniumPlayer-multiversion)
+[![版本](https://img.shields.io/badge/%E5%9F%BA%E7%BA%BF%E7%89%88%E6%9C%AC-2.7.1-e44050?style=flat-square&labelColor=2b2b33)](https://github.com/zihe114514/MuoniumPlayer-multiversion)
+[![GTNH 适配](https://img.shields.io/badge/GTNH-1.7.10%20%7C%202.8.x%20%7C%202.9.x-3d8528?style=flat-square&labelColor=2b2b33)](1.7.10-gtnh/README.md)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.7.10%20GTNH%20%7C%201.20.1%20~%2026.3-3d8528?style=flat-square&labelColor=2b2b33)](#支持的版本)
+[![Java](https://img.shields.io/badge/Java-17%20~%2026%20(lwjgl3ify)-e08a1e?style=flat-square&labelColor=2b2b33)](1.7.10-gtnh/README.md)
 [![许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-Apache--2.0-4a9e5c?style=flat-square&labelColor=2b2b33)](LICENSE)
 
-<a href="https://qm.qq.com/q/uNHkCoTusU"><img src="https://img.shields.io/badge/QQ%20%E7%BE%A4-27635246-%2312b7f5?style=for-the-badge&labelColor=%2312b7f5&color=%232b2b33" alt="QQ 群 27635246"></a>
+[![原项目星标](https://img.shields.io/github/stars/zihe114514/MuoniumPlayer-multiversion?style=flat-square&label=%E5%8E%9F%E9%A1%B9%E7%9B%AE%E6%98%9F%E6%A0%87&labelColor=2b2b33&color=e44050)](https://github.com/zihe114514/MuoniumPlayer-multiversion/stargazers)
+[![原版官网](https://img.shields.io/badge/%E5%8E%9F%E7%89%88%E5%AE%98%E7%BD%91-melodifymc.cc.cd-606a7a?style=flat-square&labelColor=2b2b33)](https://melodifymc.cc.cd/download)
+[![MC 百科](https://img.shields.io/badge/MC%E7%99%BE%E7%A7%91-class%2F30544-3d8528?style=flat-square&labelColor=2b2b33)](https://www.mcmod.cn/class/30544.html)
 
-<sub>技术问题、玩法交流、抢先看新版本 —— <a href="https://qm.qq.com/q/uNHkCoTusU">点此加群</a></sub>
+<a href="https://qm.qq.com/q/uNHkCoTusU"><img src="https://img.shields.io/badge/%E5%8E%9F%E9%A1%B9%E7%9B%AE%20QQ%20%E7%BE%A4-27635246-%2312b7f5?style=for-the-badge&labelColor=%2312b7f5&color=%232b2b33" alt="原项目 QQ 群 27635246"></a>
 
-[演示](#演示) &nbsp;·&nbsp; [音源](#10-个聚合音源一个播放器) &nbsp;·&nbsp; [LX 脚本](#lx-自定义脚本音源) &nbsp;·&nbsp; [音效](#音效系统蝰蛇音效--jamesdsp--场景声学) &nbsp;·&nbsp; [一起听](#一起听三种开法两种不需要服务端) &nbsp;·&nbsp; [汽水](#汽水音乐用你自己的会员听完整版) &nbsp;·&nbsp; [版本](#支持的版本) &nbsp;·&nbsp; [安装](#安装三步装好) &nbsp;·&nbsp; [赞助](#赞助)
+<sub>原项目官方交流群 —— <a href="https://qm.qq.com/q/uNHkCoTusU">点此加群</a>（<b>GTNH 1.7.10 移植版问题请在本仓库提 Issue，勿打扰原群</b>）</sub>
+
+[GTNH 1.7.10 安装与构建](1.7.10-gtnh/README.md) &nbsp;·&nbsp; [演示](#演示) &nbsp;·&nbsp; [音源](#10-个聚合音源一个播放器) &nbsp;·&nbsp; [LX 脚本](#lx-自定义脚本音源) &nbsp;·&nbsp; [音效](#音效系统蝰蛇音效--jamesdsp--场景声学) &nbsp;·&nbsp; [一起听](#一起听三种开法两种不需要服务端) &nbsp;·&nbsp; [版本](#支持的版本) &nbsp;·&nbsp; [安装](#安装三步装好) &nbsp;·&nbsp; [赞助原作者](#赞助)
 
 </div>
 
