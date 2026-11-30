@@ -63,3 +63,13 @@ Minecraft 是 Mojang AB 的商标。本项目与 Mojang AB 无关，
 YouTube Music、哔哩哔哩、Spotify、GD 音乐台）的名称、图标与商标
 归各自权利人所有。README 中展示这些标识仅用于说明本 Mod 支持哪些
 平台，不表示任何隶属、合作或背书关系。
+
+────────────────────────────────────────
+非官方 GTNH 1.7.10 移植改动声明（Apache-2.0 §4(b)）
+────────────────────────────────────────
+
+本分支/仓库基于上游 https://github.com/zihe114514/MuoniumPlayer-multiversion
+新增了 1.7.10-gtnh/ 原生兼容移植模块，并对 muonium-common/ 与既有版本的
+SettingsHostAccess.java 进行了少量共享层解耦改动，以适配 GTNH（Minecraft 1.7.10、
+Java 17-26、lwjgl3ify、UniMixins、Angelica 1.x/2.x）。
+原有版权与作者署名（MuoniumPlayer Team / zihe114514 及上游贡献者）保持不变。

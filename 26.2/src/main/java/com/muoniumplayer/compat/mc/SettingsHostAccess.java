@@ -62,4 +62,43 @@ public final class SettingsHostAccess {
         Screen parent = client.gui.screen();
         client.gui.setScreen(new HudStudioScreen(() -> client.gui.setScreen(parent)));
     }
+
+    /** 是否正在客户端主线程（渲染线程）上。 */
+    public static boolean isCallingFromMainThread() {
+        Minecraft client = Minecraft.getInstance();
+        return client != null ? client.isSameThread() : "Render thread".equals(Thread.currentThread().getName());
+    }
+
+    /** 当前客户端账号名；不可用时返回 null。 */
+    public static String clientPlayerName() {
+        Minecraft client = Minecraft.getInstance();
+        return client == null || client.getUser() == null ? null : client.getUser().getName();
+    }
+
+    /** 读系统剪贴板（仅渲染线程调用）。 */
+    public static String getClipboardString() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.keyboardHandler == null || !mc.isSameThread()) {
+            return "";
+        }
+        String text = mc.keyboardHandler.getClipboard();
+        return text == null ? "" : text;
+    }
+
+    /** 写系统剪贴板；非渲染线程自动投递到主线程。 */
+    public static void setClipboardString(String copyText) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.keyboardHandler == null || copyText == null || copyText.isEmpty()) {
+            return;
+        }
+        if (mc.isSameThread()) {
+            mc.keyboardHandler.setClipboard(copyText);
+        } else {
+            mc.execute(() -> {
+                if (mc.keyboardHandler != null) {
+                    mc.keyboardHandler.setClipboard(copyText);
+                }
+            });
+        }
+    }
 }

@@ -1,0 +1,16 @@
+[
+{
+  "modid": "muonium",
+  "name": "MuoniumPlayer (GTNH Unofficial Port)",
+  "description": "Unofficial GTNH 1.7.10 compatibility port of MuoniumPlayer (https://github.com/zihe114514/MuoniumPlayer-multiversion) under Apache-2.0. All original features and copyright belong to the original authors (MuoniumPlayer Team / zihe114514).",
+  "version": "${modVersion}",
+  "mcversion": "1.7.10",
+  "url": "https://github.com/zihe114514/MuoniumPlayer-multiversion",
+  "updateUrl": "",
+  "authorList": ["心事抱抱", "云杉", "N0ne", "eyz2021", "zihe114514", "MuoniumPlayer Team"],
+  "credits": "Original Mod by MuoniumPlayer Team (心事抱抱, 云杉, N0ne, eyz2021 / zihe114514). Unofficial GTNH 1.7.10 port built on lwjgl3ify, UniMixins, Angelica, and Skija.",
+  "logoFile": "",
+  "screenshots": [],
+  "dependencies": []
+}
+]

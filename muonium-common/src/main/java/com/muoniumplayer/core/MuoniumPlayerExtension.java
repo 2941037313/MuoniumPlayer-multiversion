@@ -118,9 +118,7 @@ public class MuoniumPlayerExtension {
      * 等价于 1.8.9 的 {@code IThreadListener#isCallingFromMinecraftThread()}，不依赖线程名。
      */
     public static boolean isCallingFromMainThread() {
-        net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
-        // 极早期（Minecraft 尚未构造完）退化成按名字判断，避免 NPE。
-        return client != null ? client.isSameThread() : "Render thread".equals(Thread.currentThread().getName());
+        return com.muoniumplayer.compat.mc.SettingsHostAccess.isCallingFromMainThread();
     }
 
 }

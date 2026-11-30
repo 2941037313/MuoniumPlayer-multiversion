@@ -82,7 +82,7 @@ public final class GuiPresetSettings extends GuiScreen {
     }
 
     @Override
-    protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
+    protected void mouseClicked(int mouseX, int mouseY, int mouseButton) {
         if (closed) return;
         RenderSystem.refreshResolution();
         WindowAdaptiveScale.beginForced();
@@ -95,7 +95,7 @@ public final class GuiPresetSettings extends GuiScreen {
     }
 
     @Override
-    protected void keyTyped(char typedChar, int keyCode) throws IOException {
+    protected void keyTyped(char typedChar, int keyCode) {
         if (!closed) panel.onKeyTypedReceived(typedChar, keyCode);
     }
 

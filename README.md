@@ -1,3 +1,14 @@
+> [!IMPORTANT]
+> **非官方 GTNH 1.7.10 移植声明 / Unofficial GTNH 1.7.10 Port Notice**
+>
+> - **纯搬运与适配声明**：本仓库是基于原项目 **[zihe114514/MuoniumPlayer-multiversion](https://github.com/zihe114514/MuoniumPlayer-multiversion)** 制作的 **非官方 Minecraft 1.7.10（GTNH）原生兼容移植版**，仅用于让 GTNH（Java 17–26 / `lwjgl3ify` / `UniMixins` / `Angelica`）玩家也能在游戏内使用 MuoniumPlayer。
+> - **原作者与版权声明**：本项目的全部核心功能、设计、美术与原始著作权均完全归属原作者 **MuoniumPlayer Team（心事抱抱、云杉、N0ne、eyz2021 / [zihe114514](https://github.com/zihe114514)）** 及上游贡献者所有。本仓库严格保留原作者署名、原官方链接与原赞助信息，**绝不主张原作者身份**。
+> - **改动说明（Apache-2.0 §4(b)）**：本仓库在原仓库 Apache-2.0 许可下新增了 [`1.7.10-gtnh/`](1.7.10-gtnh/) 适配工程（含 GTNH 1.7.10 兼容层、Angelica 1.x/2.x Core Profile `RawGL` 隔离层、GL 3.2 3D 歌词/音箱渲染桥与 Mixin），并对 `muonium-common/` 及既有 7 个版本树的 `SettingsHostAccess.java` 做了少量共享层解耦修改；完整保留上游 [LICENSE](LICENSE)、[NOTICE](NOTICE) 与全部第三方许可文件。
+> - **反馈边界与侵权/撤下联系**：与 **GTNH 1.7.10 移植版** 相关的 Bug 或兼容性问题请**仅在本仓库提交 Issue**，**请勿打扰上游原作者及原官方交流群**。如原作者认为本搬运/移植版存在不妥之处或希望下架、调整说明，请直接联系，将第一时间无条件配合处理。
+> - **GTNH 1.7.10 安装与构建说明**：详见 [`1.7.10-gtnh/README.md`](1.7.10-gtnh/README.md)。
+
+---
+
 <div align="center">
 
 <img src="assets/icon.png" width="108" alt="MuoniumPlayer">
@@ -396,6 +407,7 @@ Windows / Linux / macOS / Android，电脑和手机启动器都能跑。
 
 | Minecraft | 加载器 | Java |
 | --- | --- | --- |
+| 1.7.10（GTNH，**非官方移植**） | Forge 1.7.10 + lwjgl3ify + UniMixins | 17 – 26 |
 | 1.20.1 | Fabric / Forge | 17 |
 | 1.21.1 | Fabric / NeoForge | 21 |
 | 1.21.10 | Fabric / NeoForge | 21 |

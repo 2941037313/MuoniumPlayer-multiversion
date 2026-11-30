@@ -1,7 +1,7 @@
 package com.muoniumplayer.core.utils;
 
 import com.muoniumplayer.compat.lwjgl2.Keyboard;
-import net.minecraft.client.Minecraft;
+import com.muoniumplayer.compat.mc.SettingsHostAccess;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -40,16 +40,8 @@ public class KeyboardUtils {
      * 读系统剪贴板。读不到时返回空串（所有调用方都按「空串 = 没内容」处理）。
      */
     public static String getClipboardString() {
-        Minecraft mc = Minecraft.getInstance();
-        if (mc == null || mc.keyboardHandler == null) {
-            return "";
-        }
-        if (!mc.isSameThread()) {
-            logFailureOnce("读剪贴板必须在渲染线程上，当前线程是 " + Thread.currentThread().getName());
-            return "";
-        }
         try {
-            String text = mc.keyboardHandler.getClipboard();
+            String text = SettingsHostAccess.getClipboardString();
             return text == null ? "" : text;
         } catch (Throwable t) {
             logFailureOnce("读剪贴板失败: " + t);
@@ -58,26 +50,14 @@ public class KeyboardUtils {
     }
 
     /**
-     * 写系统剪贴板。空串与 null 直接忽略（GLFW 允许写空串，但调用方一律把它当「没东西可复制」）。
+     * 写系统剪贴板。空串与 null 直接忽略（GLFW/SDL 允许写空串，但调用方一律把它当「没东西可复制」）。
      */
     public static void setClipboardString(String copyText) {
         if (StringUtils.isEmpty(copyText)) {
             return;
         }
-        Minecraft mc = Minecraft.getInstance();
-        if (mc == null || mc.keyboardHandler == null) {
-            return;
-        }
-        if (mc.isSameThread()) {
-            writeClipboard(mc, copyText);
-        } else {
-            mc.execute(() -> writeClipboard(mc, copyText));
-        }
-    }
-
-    private static void writeClipboard(Minecraft mc, String copyText) {
         try {
-            mc.keyboardHandler.setClipboard(copyText);
+            SettingsHostAccess.setClipboardString(copyText);
         } catch (Throwable t) {
             logFailureOnce("写剪贴板失败: " + t);
         }

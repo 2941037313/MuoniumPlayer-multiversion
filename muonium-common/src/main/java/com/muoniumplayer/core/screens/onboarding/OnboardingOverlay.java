@@ -234,8 +234,7 @@ final class OnboardingOverlay {
 
     private String playerName() {
         try {
-            net.minecraft.client.Minecraft client = net.minecraft.client.Minecraft.getInstance();
-            String name = client == null ? null : client.getUser().getName();
+            String name = com.muoniumplayer.compat.mc.SettingsHostAccess.clientPlayerName();
             return name == null || name.isEmpty() ? "玩家" : name;
         } catch (Throwable unavailable) {
             // 取不到名字不该让一行欢迎文字把整层带崩。

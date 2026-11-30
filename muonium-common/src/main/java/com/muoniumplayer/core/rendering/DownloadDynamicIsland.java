@@ -3964,10 +3964,11 @@ public final class DownloadDynamicIsland implements SharedConstants, SharedRende
      */
     private static double[] musicMouseLayout() {
         try {
-            net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
-            if (mc == null || mc.getWindow() == null) return null;
-            int framebufferWidth = Math.max(1, mc.getWindow().getWidth());
-            int framebufferHeight = Math.max(1, mc.getWindow().getHeight());
+            int rawW = com.muoniumplayer.compat.lwjgl2.Display.getWidth();
+            int rawH = com.muoniumplayer.compat.lwjgl2.Display.getHeight();
+            if (rawW <= 0 || rawH <= 0) return null;
+            int framebufferWidth = Math.max(1, rawW);
+            int framebufferHeight = Math.max(1, rawH);
             double layoutWidth = RenderSystem.getLayoutWidth();
             double layoutHeight = RenderSystem.getLayoutHeight();
             if (layoutWidth <= 1.0 || layoutHeight <= 1.0) return null;

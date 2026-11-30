@@ -1,0 +1,337 @@
+import java.security.MessageDigest
+
+// ==================== 1. Flatten Multi-Release shaded libs + FFmpeg slim runtime ====================
+// Multi-Release jars (skija-shared, types, jna, etc.) contain Java 9+ implementations under
+// META-INF/versions/N/. Promote them to root so Java 17-26 runtimes use java.lang.ref.Cleaner
+// instead of removed sun.misc.Cleaner.
+def windowsFfmpegRoot = rootProject.file('../native/ffmpeg/prebuilt/windows-x86_64')
+def windowsFfmpegManifest = new File(windowsFfmpegRoot, 'manifest.json')
+if (!windowsFfmpegManifest.isFile()) {
+    throw new GradleException("Missing verified Windows FFmpeg native build input: ${windowsFfmpegManifest}")
+}
+
+def bundleThirdPartyLibs = tasks.register('bundleThirdPartyLibs', Jar) {
+    group = 'build'
+    description = 'Flattens Multi-Release shaded libraries and slim Windows FFmpeg runtime into one jar'
+    destinationDirectory = layout.buildDirectory.dir('tmp/bundleThirdPartyLibs')
+    archiveBaseName = 'muonium-gtnh-libs'
+    archiveVersion = project.version.toString()
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    includeEmptyDirs = false
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+
+    inputs.file(windowsFfmpegManifest)
+
+    doFirst {
+        def metadata = new groovy.json.JsonSlurper().parse(windowsFfmpegManifest)
+        metadata.files.each { relative, expected ->
+            def input = new File(windowsFfmpegRoot, relative)
+            if (!input.isFile() || input.length() != expected.bytes) {
+                throw new GradleException("Missing or incomplete FFmpeg native: ${relative}")
+            }
+            def digest = MessageDigest.getInstance('SHA-256').digest(input.bytes).encodeHex().toString()
+            if (digest != expected.sha256) {
+                throw new GradleException("FFmpeg native input hash mismatch: ${relative}")
+            }
+        }
+    }
+
+    // 1. Multi-Release Java 9+ classes win over Java 8 base classes
+    from({ configurations.shadedLibs.collect { zipTree(it) } }) {
+        include 'META-INF/versions/**'
+        exclude '**/module-info.class'
+        eachFile { it.path = it.path.replaceFirst('^META-INF/versions/\\d+/', '') }
+    }
+    // 2. Base shaded libraries
+    from({ configurations.shadedLibs.collect { zipTree(it) } }) {
+        exclude 'META-INF/versions/**'
+        exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+        exclude '**/module-info.class'
+    }
+    // 3. JavaCPP + FFmpeg Java bindings (stripped of unused avdevice/avfilter)
+    from({ configurations.ffmpegJava.collect { zipTree(it) } }) {
+        exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+        exclude '**/module-info.class', 'META-INF/versions/**'
+        exclude 'META-INF/native-image/**/jniavdevice/**', 'META-INF/native-image/**/jniavfilter/**'
+        exclude 'org/bytedeco/ffmpeg/avdevice/**', 'org/bytedeco/ffmpeg/avfilter/**'
+        exclude 'org/bytedeco/ffmpeg/global/avdevice.class', 'org/bytedeco/ffmpeg/global/avfilter.class'
+        exclude 'org/bytedeco/ffmpeg/presets/avdevice.class', 'org/bytedeco/ffmpeg/presets/avfilter.class'
+    }
+    // 4. Verified Windows slim FFmpeg DLLs + manifest + licenses
+    from(windowsFfmpegRoot) {
+        include '**/*.dll'
+        into 'org/bytedeco'
+    }
+    from(windowsFfmpegManifest) {
+        into 'META-INF/muonium/ffmpeg/windows'
+        rename { 'build-manifest.json' }
+    }
+    from(rootProject.file('../native/ffmpeg/licenses')) {
+        into 'META-INF/muonium/ffmpeg/licenses'
+        exclude '.gitattributes'
+    }
+    // 5. Upstream Apache-2.0 LICENSE, NOTICE, and Skia/Skija third-party licenses
+    from(rootProject.file('../LICENSE')) {
+        into 'META-INF'
+    }
+    from(rootProject.file('../NOTICE')) {
+        into 'META-INF'
+    }
+    from(rootProject.file('../1.20.1 recode/licenses')) {
+        into 'META-INF/licenses'
+    }
+}
+
+// Feed bundled libs + LWJGL 3 ahead of legacy LWJGL 2 on compileClasspath
+dependencies {
+    implementation files(bundleThirdPartyLibs)
+}
+
+tasks.named('compileJava', JavaCompile).configure {
+    dependsOn(bundleThirdPartyLibs)
+    doFirst {
+        // Put LWJGL 3 jars BEFORE legacy MC 1.7.10 LWJGL 2 so org.lwjgl.opengl/openal/system
+        // resolve cleanly to LWJGL 3 (the exact runtime provided by lwjgl3ify).
+        def filtered = classpath.filter { File f ->
+            def n = f.name
+            !(n.startsWith('lwjgl-2.') || n.startsWith('lwjgl_util-2.') || n.startsWith('lwjgl-platform-2.'))
+        }
+        classpath = configurations.lwjgl3Compile + filtered
+    }
+    doLast {
+        // 1. Route Skija internal GL helpers (GlassBackdrop, SkijaTrailRenderer) compiled from
+        //    muonium-common through RawGL so Angelica's GLSMRedirector never redirects them into
+        //    GLStateManager's software cache (or warns/crashes on LWJGL3-only methods like
+        //    glColorMaski / glGetIntegeri_v(II[I)V).
+        // 2. Annotate remaining compiled non-Mixin classes that reference org/lwjgl/ with
+        //    @Lwjgl3Aware so dev runClient matches production JAR manifest behavior.
+        def outDir = destinationDirectory.get().asFile
+        if (!outDir.isDirectory()) return
+        def markerDesc = 'Lme/eigenraven/lwjgl3ify/api/Lwjgl3Aware;'
+        def rawGlOwner = 'com/muoniumplayer/render/skija/RawGL'
+        int rawGlPatched = 0
+        int patched = 0
+        outDir.eachFileRecurse { File f ->
+            if (!f.isFile() || !f.name.endsWith('.class')) return
+            def rel = outDir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+            if (rel.startsWith('com/muoniumplayer/mixin/')) return
+            byte[] bytes = f.bytes
+
+            boolean routeToRawGl = rel.startsWith('com/muoniumplayer/render/skija/GlassBackdrop') ||
+                    rel.startsWith('com/muoniumplayer/render/skija/SkijaTrailRenderer')
+            if (routeToRawGl && new String(bytes, 'ISO-8859-1').contains('org/lwjgl/opengl/GL')) {
+                def crRaw = new org.objectweb.asm.ClassReader(bytes)
+                // Build a clean constant pool (no ClassReader copy) so dead org/lwjgl/opengl/GL*
+                // entries are completely stripped and AngelicaRedirector.shouldTransform() skips it.
+                def cwRaw = new org.objectweb.asm.ClassWriter(0)
+                boolean[] changed = [false] as boolean[]
+                crRaw.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, cwRaw) {
+                    @Override
+                    org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        def mv = super.visitMethod(access, name, desc, sig, ex)
+                        return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                            @Override
+                            void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean isInterface) {
+                                if (opcode == org.objectweb.asm.Opcodes.INVOKESTATIC
+                                        && owner != null
+                                        && owner.startsWith('org/lwjgl/opengl/GL')
+                                        && owner != 'org/lwjgl/opengl/GL') {
+                                    changed[0] = true
+                                    super.visitMethodInsn(opcode, rawGlOwner, mName, mDesc, false)
+                                    return
+                                }
+                                super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface)
+                            }
+                        }
+                    }
+                }, 0)
+                if (changed[0]) {
+                    bytes = cwRaw.toByteArray()
+                    f.bytes = bytes
+                    rawGlPatched++
+                }
+            }
+
+            if (!new String(bytes, 'ISO-8859-1').contains('org/lwjgl/')) return
+            def cr = new org.objectweb.asm.ClassReader(bytes)
+            boolean alreadyAnnotated = false
+            cr.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                @Override
+                org.objectweb.asm.AnnotationVisitor visitAnnotation(String desc, boolean visible) {
+                    if (desc == markerDesc) alreadyAnnotated = true
+                    return null
+                }
+            }, org.objectweb.asm.ClassReader.SKIP_CODE | org.objectweb.asm.ClassReader.SKIP_DEBUG | org.objectweb.asm.ClassReader.SKIP_FRAMES)
+            if (alreadyAnnotated) return
+            def cw = new org.objectweb.asm.ClassWriter(cr, 0)
+            cr.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, cw) {
+                @Override
+                void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                    super.visit(version, access, name, signature, superName, interfaces)
+                    super.visitAnnotation(markerDesc, true)?.visitEnd()
+                }
+            }, 0)
+            f.bytes = cw.toByteArray()
+            patched++
+        }
+        if (rawGlPatched > 0) {
+            logger.lifecycle("Routed ${rawGlPatched} Skija GL helper classes through RawGL for Angelica isolation")
+        }
+        if (patched > 0) {
+            logger.lifecycle("Annotated ${patched} LWJGL 3 shared classes with @Lwjgl3Aware for dev runClient parity")
+        }
+    }
+}
+
+tasks.named('compileTestJava', JavaCompile).configure {
+    dependsOn(bundleThirdPartyLibs)
+    doFirst {
+        def filtered = classpath.filter { File f ->
+            def n = f.name
+            !(n.startsWith('lwjgl-2.') || n.startsWith('lwjgl_util-2.') || n.startsWith('lwjgl-platform-2.'))
+        }
+        classpath = configurations.lwjgl3Compile + filtered
+    }
+}
+
+// ==================== 2. Manifest attributes for UniMixins + lwjgl3ify ====================
+tasks.named('jar', Jar).configure {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes(
+            'Lwjgl3ify-Aware': 'true',
+            'MixinConfigs': 'mixins.muonium.json',
+            'FMLCorePluginContainsFMLMod': 'true',
+            'TweakClass': 'org.spongepowered.asm.launch.MixinTweaker',
+            'ForceLoadAsMod': 'true',
+        )
+    }
+}
+
+// ==================== 3. Merge bundled libs + relocate org.slf4j into final reobf GTNH release JAR ====================
+// Reobf only runs on our compiled mod classes; then we merge bundleThirdPartyLibs into the
+// final reobfJar and relocate org/slf4j/ -> com/muoniumplayer/shaded/slf4j/ because lwjgl3ify
+// adds org.slf4j. to LaunchClassLoader's classLoaderExceptions while GTNH does not ship slf4j
+// on the system classpath.
+tasks.matching { it.name == 'reobfJar' }.configureEach { reobfTask ->
+    dependsOn(bundleThirdPartyLibs)
+    doLast {
+        def outJar = reobfTask.outputs.files.singleFile
+        def tempJar = new File(outJar.parentFile, outJar.name + '.tmp')
+        def libsJar = bundleThirdPartyLibs.get().archiveFile.get().asFile
+        def seen = new HashSet<String>()
+
+        def slf4jSrc = 'org/slf4j/'
+        def slf4jDst = 'com/muoniumplayer/shaded/slf4j/'
+        def remapper = new org.objectweb.asm.commons.Remapper() {
+            @Override
+            String map(String internalName) {
+                if (internalName != null && internalName.startsWith(slf4jSrc)) {
+                    return slf4jDst + internalName.substring(slf4jSrc.length())
+                }
+                return internalName
+            }
+        }
+        def remapClassBytes = { byte[] raw ->
+            if (!new String(raw, 'ISO-8859-1').contains(slf4jSrc)) {
+                return raw
+            }
+            def cr = new org.objectweb.asm.ClassReader(raw)
+            def cw = new org.objectweb.asm.ClassWriter(0)
+            cr.accept(new org.objectweb.asm.commons.ClassRemapper(cw, remapper), 0)
+            return cw.toByteArray()
+        }
+        def writeRemappedEntry = { java.util.zip.ZipOutputStream zos, java.util.zip.ZipFile zf, java.util.zip.ZipEntry entry, boolean skipManifest ->
+            if (entry.isDirectory()) return
+            if (skipManifest && entry.name == 'META-INF/MANIFEST.MF') return
+            def outName = entry.name
+            byte[] data = zf.getInputStream(entry).withCloseable { it.readAllBytes() }
+            if (outName.startsWith(slf4jSrc)) {
+                outName = slf4jDst + outName.substring(slf4jSrc.length())
+            } else if (outName == 'META-INF/services/org.slf4j.spi.SLF4JServiceProvider') {
+                outName = 'META-INF/services/com.muoniumplayer.shaded.slf4j.spi.SLF4JServiceProvider'
+                data = new String(data, 'UTF-8').replace('org.slf4j.', 'com.muoniumplayer.shaded.slf4j.').getBytes('UTF-8')
+            }
+            if (outName.endsWith('.class')) {
+                data = remapClassBytes(data)
+            }
+            if (seen.add(outName)) {
+                zos.putNextEntry(new java.util.zip.ZipEntry(outName))
+                zos.write(data)
+                zos.closeEntry()
+            }
+        }
+
+        new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(tempJar)).withCloseable { zos ->
+            // 1. Copy all reobfuscated mod classes, mixin refmap, resources, and MANIFEST.MF first
+            new java.util.zip.ZipFile(outJar).withCloseable { zf ->
+                zf.entries().each { entry -> writeRemappedEntry(zos, zf, entry, false) }
+            }
+            // 2. Append bundled third-party classes & FFmpeg natives (excluding duplicate MANIFEST)
+            new java.util.zip.ZipFile(libsJar).withCloseable { zf ->
+                zf.entries().each { entry -> writeRemappedEntry(zos, zf, entry, true) }
+            }
+        }
+        if (!outJar.delete()) {
+            throw new GradleException("Could not replace ${outJar}")
+        }
+        if (!tempJar.renameTo(outJar)) {
+            throw new GradleException("Could not move merged jar to ${outJar}")
+        }
+        logger.lifecycle("Merged & relocated GTNH release JAR (${outJar.length()} bytes): ${outJar}")
+    }
+}
+
+def distDir = rootProject.file('../dist')
+tasks.register('collectDist', Copy) {
+    group = 'build'
+    description = "Copies the reobfuscated GTNH release JAR into ${distDir}"
+    dependsOn 'build'
+    from(layout.buildDirectory.dir('libs')) {
+        include "MuoniumPlayer-1.7.10-gtnh-${project.version}.jar"
+    }
+    into distDir
+    doFirst {
+        distDir.mkdirs()
+        project.fileTree(distDir) {
+            include 'MuoniumPlayer-1.7.10-gtnh-*.jar'
+        }.each { it.delete() }
+    }
+}
+
+// ==================== 4. JUnit 5 test setup (with Windows non-ASCII path workaround) ====================
+test {
+    useJUnitPlatform()
+    javaLauncher = javaToolchains.launcherFor {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+    doFirst {
+        def filtered = classpath.filter { File f ->
+            def n = f.name
+            !(n.startsWith('lwjgl-2.') || n.startsWith('lwjgl_util-2.') || n.startsWith('lwjgl-platform-2.'))
+        }
+        classpath = configurations.lwjgl3Compile + filtered
+        def hasNonAscii = projectDir.absolutePath.chars().anyMatch { it > 127 }
+        if (hasNonAscii) {
+            def stagingDir = new File(System.getProperty('java.io.tmpdir'), 'muonium-gtnh-test-cp')
+            stagingDir.deleteDir()
+            def mainDest = new File(stagingDir, 'main')
+            def testDest = new File(stagingDir, 'test')
+            project.copy {
+                from sourceSets.main.output
+                into mainDest
+            }
+            project.copy {
+                from sourceSets.test.output
+                into testDest
+            }
+            classpath = files(testDest, mainDest) + classpath.filter { f -> !f.absolutePath.startsWith(projectDir.absolutePath) }
+        }
+    }
+    systemProperty 'java.awt.headless', 'true'
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat 'full'
+    }
+}

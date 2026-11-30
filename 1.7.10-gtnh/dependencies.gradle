@@ -1,0 +1,68 @@
+configurations {
+    shadedLibs {
+        canBeResolved = true
+        canBeConsumed = false
+        exclude group: 'com.google.code.gson', module: 'gson'
+        exclude group: 'com.google.guava', module: 'guava'
+        exclude group: 'commons-io', module: 'commons-io'
+        exclude group: 'org.apache.commons', module: 'commons-lang3'
+        exclude group: 'org.apache.logging.log4j'
+        exclude group: 'org.lwjgl'
+        exclude group: 'org.lwjgl.lwjgl'
+    }
+    ffmpegJava {
+        canBeResolved = true
+        canBeConsumed = false
+        transitive = false
+    }
+    lwjgl3Compile {
+        canBeResolved = true
+        canBeConsumed = false
+    }
+}
+
+def lwjgl3Version = '3.3.3'
+def skijaVersion = '0.143.17'
+def ffmpegVersion = '8.1.2-1.5.14'
+def javaCppVersion = '1.5.14'
+
+dependencies {
+    // Real LWJGL 3 API (compatible with both GTNH 2.8.x LWJGL 3.3.3 and GTNH 2.9.x LWJGL 3.4.x)
+    lwjgl3Compile "org.lwjgl:lwjgl:${lwjgl3Version}"
+    lwjgl3Compile "org.lwjgl:lwjgl-opengl:${lwjgl3Version}"
+    lwjgl3Compile "org.lwjgl:lwjgl-openal:${lwjgl3Version}"
+    lwjgl3Compile "org.lwjgl:lwjgl-tinyfd:${lwjgl3Version}"
+
+    // lwjgl3ify runtime API + org.lwjglx.* compat layer (compileOnly: provided by GTNH runtime)
+    compileOnly("com.github.GTNewHorizons:lwjgl3ify:3.0.34:api") { transitive = false }
+    compileOnly("com.github.GTNewHorizons:lwjgl3ify:3.0.34") { transitive = false }
+
+    // Shaded third-party runtime libraries bundled into the release JAR
+    shadedLibs "io.github.humbleui:skija-shared:${skijaVersion}"
+    shadedLibs "io.github.humbleui:types:0.2.0"
+    shadedLibs "com.google.zxing:core:3.5.3"
+    shadedLibs "net.java.dev.jna:jna:5.14.0"
+    shadedLibs "net.java.dev.jna:jna-platform:5.14.0"
+    shadedLibs "org.slf4j:slf4j-api:2.0.16"
+    shadedLibs "org.slf4j:slf4j-nop:2.0.16"
+    shadedLibs files(rootProject.file('../1.20.1 recode/libs/rhino-relocated-1.7.15.jar'))
+
+    // JavaCPP + FFmpeg Java bindings (native Windows slim DLLs bundled from ../native/ffmpeg)
+    ffmpegJava "org.bytedeco:javacpp:${javaCppVersion}"
+    ffmpegJava "org.bytedeco:ffmpeg:${ffmpegVersion}"
+
+    // Optional Simple Voice Chat API (compileOnly)
+    compileOnly files(rootProject.file('../1.20.1 recode/libs/voicechat-api-2.6.27.jar'))
+
+    // Compile-time annotations & Lombok
+    compileOnly 'org.projectlombok:lombok:1.18.30'
+    annotationProcessor 'org.projectlombok:lombok:1.18.30'
+    compileOnly 'org.jetbrains:annotations:20.1.0'
+
+    // Dev runClient Skija native library (production uses companion auto-download)
+    runtimeOnlyNonPublishable "io.github.humbleui:skija-windows-x64:${skijaVersion}"
+
+    // Unit / static tests
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
+}
