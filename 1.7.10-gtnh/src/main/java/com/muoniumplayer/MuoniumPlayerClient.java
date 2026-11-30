@@ -24,6 +24,7 @@ import com.muoniumplayer.core.ncm.music.MusicSpin;
 import com.muoniumplayer.core.ncm.music.acoustics.AcousticsRuntime;
 import com.muoniumplayer.core.ncm.music.acoustics.SceneAcoustics;
 import com.muoniumplayer.core.ncm.music.ambient.AmbientMusicController;
+import com.muoniumplayer.core.ncm.music.ambient.AmbientSettings;
 import com.muoniumplayer.core.rendering.DownloadDynamicIsland;
 import com.muoniumplayer.core.rendering.animation.Interpolations;
 import com.muoniumplayer.core.rendering.rendersystem.RenderSystem;
@@ -193,8 +194,9 @@ public final class MuoniumPlayerClient {
                     (float) (Math.cos(lpYaw) * Math.sin(lpPitch)));
         }
 
-        // ---- 环境智能选曲 ----
-        AmbientMusicController.onClientTick(AmbientProbe.captureOrNull(mc));
+        // ---- 环境智能选曲（关闭时跳过方块与实体包围盒采样，避免 GTNH 基地主线程空耗） ----
+        AmbientMusicController.onClientTick(
+                AmbientSettings.isEnabled() ? AmbientProbe.captureOrNull(mc) : null);
 
         // ---- 可配置快捷键（未打开任何 GUI 时触发） ----
         if (keyOpenMusic != null) {
@@ -306,9 +308,17 @@ public final class MuoniumPlayerClient {
     }
 
     public void onHudRender() {
-        if (this.api == null) return;
+        if (this.api == null || hudRenderDisabled) return;
+        // 在开启 Skija 帧与 GL 快照之前先判普通界面跳过条件，避免打开背包/机器/NEI 时每帧空跑渲染
+        Minecraft mc = Minecraft.getMinecraft();
+        GuiScreen open = mc == null ? null : mc.currentScreen;
+        if (open != null && !(open instanceof NCMScreen)
+                && !isHudEditorScreen(open)
+                && !DownloadDynamicIsland.isDownloadActive()
+                && !DownloadDynamicIsland.needsTrackNoticeOverlay()) {
+            return;
+        }
         try {
-            if (hudRenderDisabled) return;
             inSkijaFrame(this::onHudRenderUnguarded);
         } catch (Throwable t) {
             hudRenderDisabled = true;
@@ -321,14 +331,6 @@ public final class MuoniumPlayerClient {
     }
 
     private void onHudRenderUnguarded() {
-        Minecraft mc = Minecraft.getMinecraft();
-        GuiScreen open = mc == null ? null : mc.currentScreen;
-        if (open != null && !(open instanceof NCMScreen)
-                && !isHudEditorScreen(open)
-                && !DownloadDynamicIsland.isDownloadActive()
-                && !DownloadDynamicIsland.needsTrackNoticeOverlay()) {
-            return;
-        }
         api.getGLStateManager().pushAttrib();
         api.getGLStateManager().pushMatrix();
         try {

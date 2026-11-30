@@ -200,6 +200,65 @@ class GtnhCompatTest {
             byte[] bytes = readClassResource(res);
             verifyRawGlCalls(res, bytes, rawGlMethods);
         }
+
+        // Verify GlassBackdrop routes glGetError() through RawGL.glGetErrorBackdrop() to avoid
+        // steady-state NVIDIA pipeline stalls while still verifying startup/resize captures.
+        List<String[]> backdropRefs = readMethodRefs(readClassResource("com/muoniumplayer/render/skija/GlassBackdrop.class"));
+        boolean callsThrottledError = backdropRefs.stream().anyMatch(ref ->
+                "com/muoniumplayer/render/skija/RawGL".equals(ref[0])
+                        && "glGetErrorBackdrop".equals(ref[1])
+                        && "()I".equals(ref[2]));
+        boolean callsRawUnthrottledError = backdropRefs.stream().anyMatch(ref ->
+                "com/muoniumplayer/render/skija/RawGL".equals(ref[0])
+                        && "glGetError".equals(ref[1])
+                        && "()I".equals(ref[2]));
+        assertTrue(callsThrottledError, "GlassBackdrop must route glGetError() to RawGL.glGetErrorBackdrop()");
+        assertFalse(callsRawUnthrottledError, "GlassBackdrop must not call unthrottled RawGL.glGetError()");
+    }
+
+    @Test
+    @DisplayName("WorldBillboard 3-layer QuadBucket batches glyphs cleanly and auto-grows capacity")
+    void worldBillboardQuadBucketBatching() throws Exception {
+        Class<?> bucketClass = Class.forName("com.muoniumplayer.compat.mc.WorldBillboard$QuadBucket");
+        var ctor = bucketClass.getDeclaredConstructor(boolean.class);
+        ctor.setAccessible(true);
+        Object bucket = ctor.newInstance(true);
+
+        Method isEmpty = bucketClass.getDeclaredMethod("isEmpty");
+        Method reset = bucketClass.getDeclaredMethod("reset");
+        Method appendQuad = bucketClass.getDeclaredMethod("appendQuad",
+                int.class,
+                float.class, float.class, float.class, float.class,
+                float.class, float.class, float.class, float.class,
+                float.class, float.class, float.class, float.class,
+                float.class, float.class, float.class, float.class,
+                int.class);
+        Field floatCountField = bucketClass.getDeclaredField("floatCount");
+        Field texIdField = bucketClass.getDeclaredField("texId");
+        isEmpty.setAccessible(true);
+        reset.setAccessible(true);
+        appendQuad.setAccessible(true);
+        floatCountField.setAccessible(true);
+        texIdField.setAccessible(true);
+
+        assertTrue((boolean) isEmpty.invoke(bucket));
+        // Exceed initial 128-quad capacity to verify growth path
+        for (int i = 0; i < 160; i++) {
+            appendQuad.invoke(bucket, 42,
+                    0f, 0f, 0f, 0f,
+                    0f, 1f, 0f, 1f,
+                    1f, 1f, 1f, 1f,
+                    1f, 0f, 1f, 0f,
+                    0xFFFFFFFF);
+        }
+        assertFalse((boolean) isEmpty.invoke(bucket));
+        assertEquals(42, texIdField.getInt(bucket));
+        assertEquals(160 * 6 * 9, floatCountField.getInt(bucket));
+
+        reset.invoke(bucket);
+        assertTrue((boolean) isEmpty.invoke(bucket));
+        assertEquals(0, texIdField.getInt(bucket));
+        assertEquals(0, floatCountField.getInt(bucket));
     }
 
     private static byte[] readClassResource(String resourcePath) throws IOException {

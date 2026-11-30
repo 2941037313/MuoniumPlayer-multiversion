@@ -49,6 +49,8 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
     private static final int MAX_STACK = 16;
     private static final int FLOATS_PER_VERTEX = 9; // x, y, z, u, v, r, g, b, a
     private static final int INITIAL_QUAD_CAPACITY = 256;
+    // 256 KB 流式环形 VBO（约 1213 个 quad），避免单帧内每批次反复 glBufferData orphan
+    private static final int STREAM_RING_FLOATS = 65536;
 
     private static final String VERT_SRC =
             "#version 150\n"
@@ -92,8 +94,18 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
     private int vao;
     private int vbo;
     private int vboCapacityFloats;
+    private int vboWriteOffsetFloats;
     private boolean glReady;
     private boolean glFailed;
+    private static boolean samplerCapChecked;
+    private static boolean samplerCapAvailable;
+
+    // 帧内 GL 状态缓存（避免同帧多次 flush 重复 glUseProgram/glBindVertexArray/glUniformMatrix4fv）
+    private boolean pipelineBound;
+    private boolean mvpDirty;
+    private boolean lastAdditiveSet;
+    private boolean lastAdditive;
+    private int lastBoundTex;
 
     // 当前合批状态（同纹理 + 同混合模式合批，避免不必要的 draw call）
     private int batchTexId;
@@ -102,6 +114,72 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
     private int batchFloatCount;
     private FloatBuffer uploadScratch;
     private final FloatBuffer mvpBuf = MemoryUtil.memAllocFloat(16);
+
+    // 3 层延迟字形桶（阴影 → 加色光晕 → 本体）：消除逐字交替混合模式导致的 60+ 次碎片 draw call
+    private final QuadBucket shadowBucket = new QuadBucket(false);
+    private final QuadBucket glowBucket = new QuadBucket(true);
+    private final QuadBucket inkBucket = new QuadBucket(false);
+
+    static final class QuadBucket {
+        final boolean additive;
+        int texId;
+        float[] verts = new float[128 * 6 * FLOATS_PER_VERTEX];
+        int floatCount;
+
+        QuadBucket(boolean additive) {
+            this.additive = additive;
+        }
+
+        boolean isEmpty() {
+            return floatCount <= 0;
+        }
+
+        void reset() {
+            texId = 0;
+            floatCount = 0;
+        }
+
+        void ensureCapacity(int extraFloats) {
+            int needed = floatCount + extraFloats;
+            if (needed > verts.length) {
+                verts = Arrays.copyOf(verts, Math.max(needed, verts.length * 2));
+            }
+        }
+
+        void appendQuad(int tex,
+                        float x0, float y0, float u0, float v0,
+                        float x1, float y1, float u1, float v1,
+                        float x2, float y2, float u2, float v2,
+                        float x3, float y3, float u3, float v3,
+                        int argb) {
+            this.texId = tex;
+            ensureCapacity(6 * FLOATS_PER_VERTEX);
+            float a = ((argb >>> 24) & 0xFF) / 255f;
+            float r = ((argb >>> 16) & 0xFF) / 255f;
+            float g = ((argb >>> 8) & 0xFF) / 255f;
+            float b = (argb & 0xFF) / 255f;
+            put(x0, y0, u0, v0, r, g, b, a);
+            put(x1, y1, u1, v1, r, g, b, a);
+            put(x2, y2, u2, v2, r, g, b, a);
+            put(x0, y0, u0, v0, r, g, b, a);
+            put(x2, y2, u2, v2, r, g, b, a);
+            put(x3, y3, u3, v3, r, g, b, a);
+        }
+
+        private void put(float x, float y, float u, float v, float r, float g, float b, float a) {
+            int o = floatCount;
+            verts[o] = x;
+            verts[o + 1] = y;
+            verts[o + 2] = 0f;
+            verts[o + 3] = u;
+            verts[o + 4] = v;
+            verts[o + 5] = r;
+            verts[o + 6] = g;
+            verts[o + 7] = b;
+            verts[o + 8] = a;
+            floatCount = o + 9;
+        }
+    }
 
     // 复用特效纹理与画布槽位
     private static GlTex trailTex;
@@ -147,6 +225,13 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         batchTexId = 0;
         batchAdditive = false;
         batchFloatCount = 0;
+        shadowBucket.reset();
+        glowBucket.reset();
+        inkBucket.reset();
+        pipelineBound = false;
+        mvpDirty = true;
+        lastAdditiveSet = false;
+        lastBoundTex = 0;
         active = true;
         recomputeMvp();
         return true;
@@ -155,11 +240,17 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
     /** 帧末收批。 */
     public void end() {
         try {
-            flushBatch();
+            flushAll();
         } finally {
             active = false;
+            pipelineBound = false;
+            lastAdditiveSet = false;
+            lastBoundTex = 0;
             batchTexId = 0;
             batchFloatCount = 0;
+            shadowBucket.reset();
+            glowBucket.reset();
+            inkBucket.reset();
             stackDepth = 0;
         }
     }
@@ -201,7 +292,8 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
             vbo = GL15.glGenBuffers();
             GL30.glBindVertexArray(vao);
             GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
-            vboCapacityFloats = INITIAL_QUAD_CAPACITY * 6 * FLOATS_PER_VERTEX;
+            vboCapacityFloats = Math.max(STREAM_RING_FLOATS, INITIAL_QUAD_CAPACITY * 6 * FLOATS_PER_VERTEX);
+            vboWriteOffsetFloats = 0;
             GL15.glBufferData(GL15.GL_ARRAY_BUFFER, (long) vboCapacityFloats * Float.BYTES, GL15.GL_STREAM_DRAW);
             int stride = FLOATS_PER_VERTEX * Float.BYTES;
             GL20.glEnableVertexAttribArray(0);
@@ -236,6 +328,7 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
 
     private void recomputeMvp() {
         Mat4.mul(projMat, mvStack[stackDepth], mvpMat);
+        mvpDirty = true;
     }
 
     @Override
@@ -244,7 +337,7 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         if (!active || stackDepth + 1 >= MAX_STACK) {
             return;
         }
-        flushBatch();
+        flushAll();
         float[] parent = mvStack[stackDepth];
         float[] child = mvStack[++stackDepth];
         System.arraycopy(parent, 0, child, 0, 16);
@@ -260,17 +353,47 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         if (!active || stackDepth <= 0) {
             return;
         }
-        flushBatch();
+        flushAll();
         stackDepth--;
         recomputeMvp();
     }
 
     private void prepareBatch(int texId, boolean additive) {
+        if (hasPendingGlyphBuckets()) {
+            flushGlyphBuckets();
+        }
         if (batchFloatCount > 0 && (batchTexId != texId || batchAdditive != additive)) {
             flushBatch();
         }
         batchTexId = texId;
         batchAdditive = additive;
+    }
+
+    private boolean hasPendingGlyphBuckets() {
+        return !shadowBucket.isEmpty() || !glowBucket.isEmpty() || !inkBucket.isEmpty();
+    }
+
+    private void flushAll() {
+        flushBatch();
+        flushGlyphBuckets();
+    }
+
+    private void flushGlyphBuckets() {
+        if (!hasPendingGlyphBuckets()) {
+            return;
+        }
+        if (!shadowBucket.isEmpty()) {
+            drawVertices(shadowBucket.texId, false, shadowBucket.verts, shadowBucket.floatCount);
+            shadowBucket.reset();
+        }
+        if (!glowBucket.isEmpty()) {
+            drawVertices(glowBucket.texId, true, glowBucket.verts, glowBucket.floatCount);
+            glowBucket.reset();
+        }
+        if (!inkBucket.isEmpty()) {
+            drawVertices(inkBucket.texId, false, inkBucket.verts, inkBucket.floatCount);
+            inkBucket.reset();
+        }
     }
 
     private void ensureVertCapacity(int extraFloats) {
@@ -327,53 +450,94 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
             batchFloatCount = 0;
             return;
         }
-        int vertCount = batchFloatCount / FLOATS_PER_VERTEX;
+        drawVertices(batchTexId, batchAdditive, batchVerts, batchFloatCount);
+        batchFloatCount = 0;
+    }
 
-        GL20.glUseProgram(program);
-        mvpBuf.clear();
-        mvpBuf.put(mvpMat, 0, 16).flip();
-        GL20.glUniformMatrix4fv(mvpLoc, false, mvpBuf);
-        GL20.glUniform1i(texLoc, 0);
-
-        GL13.glActiveTexture(GL13.GL_TEXTURE0);
-        if (GL.getCapabilities().OpenGL33 || GL.getCapabilities().GL_ARB_sampler_objects) {
-            GL33.glBindSampler(0, 0);
+    private void drawVertices(int texId, boolean additive, float[] verts, int floatCount) {
+        if (floatCount <= 0 || texId == 0 || !glReady) {
+            return;
         }
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, batchTexId);
+        // 本帧如有新烘焙上传的字形页，绘制前每页最多重生成一次 mipmap
+        LyricGlyphAtlasBridge.flushDirtyMipmaps();
+        int vertCount = floatCount / FLOATS_PER_VERTEX;
 
-        GL11.glEnable(GL11.GL_BLEND);
-        if (batchAdditive) {
-            GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ONE, GL11.GL_ONE);
-        } else {
-            GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
-                    GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        if (!pipelineBound) {
+            GL20.glUseProgram(program);
+            GL20.glUniform1i(texLoc, 0);
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            if (!samplerCapChecked) {
+                samplerCapChecked = true;
+                samplerCapAvailable = GL.getCapabilities().OpenGL33 || GL.getCapabilities().GL_ARB_sampler_objects;
+            }
+            if (samplerCapAvailable) {
+                GL33.glBindSampler(0, 0);
+            }
+            GL11.glEnable(GL11.GL_BLEND);
+            GL11.glDisable(GL11.GL_DEPTH_TEST);
+            GL11.glDepthMask(false);
+            GL11.glDisable(GL11.GL_CULL_FACE);
+            GL30.glBindVertexArray(vao);
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
+            pipelineBound = true;
+            lastAdditiveSet = false;
+            lastBoundTex = 0;
+            mvpDirty = true;
         }
-        GL11.glDisable(GL11.GL_DEPTH_TEST);
-        GL11.glDepthMask(false);
-        GL11.glDisable(GL11.GL_CULL_FACE);
 
-        GL30.glBindVertexArray(vao);
-        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
-        if (batchFloatCount > vboCapacityFloats) {
-            vboCapacityFloats = Math.max(batchFloatCount, vboCapacityFloats * 2);
+        if (mvpDirty) {
+            mvpBuf.clear();
+            mvpBuf.put(mvpMat, 0, 16).flip();
+            GL20.glUniformMatrix4fv(mvpLoc, false, mvpBuf);
+            mvpDirty = false;
+        }
+
+        if (lastBoundTex != texId) {
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, texId);
+            lastBoundTex = texId;
+        }
+
+        if (!lastAdditiveSet || lastAdditive != additive) {
+            if (additive) {
+                GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ONE, GL11.GL_ONE);
+            } else {
+                GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
+                        GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+            }
+            lastAdditive = additive;
+            lastAdditiveSet = true;
+        }
+
+        // 流式环形 VBO 追加写入：仅在环满或超容时 orphan 一次，避免每批次重分配显存
+        if (floatCount > vboCapacityFloats) {
+            vboCapacityFloats = Math.max(floatCount, vboCapacityFloats * 2);
+            vboWriteOffsetFloats = 0;
             GL15.glBufferData(GL15.GL_ARRAY_BUFFER, (long) vboCapacityFloats * Float.BYTES, GL15.GL_STREAM_DRAW);
-        } else {
-            // Buffer orphaning 避免 GPU 管线同步停顿
+        } else if (vboWriteOffsetFloats + floatCount > vboCapacityFloats) {
+            vboWriteOffsetFloats = 0;
             GL15.glBufferData(GL15.GL_ARRAY_BUFFER, (long) vboCapacityFloats * Float.BYTES, GL15.GL_STREAM_DRAW);
         }
 
-        if (uploadScratch == null || uploadScratch.capacity() < batchFloatCount) {
+        if (uploadScratch == null || uploadScratch.capacity() < floatCount) {
             if (uploadScratch != null) {
                 MemoryUtil.memFree(uploadScratch);
             }
-            uploadScratch = MemoryUtil.memAllocFloat(Math.max(batchFloatCount, INITIAL_QUAD_CAPACITY * 6 * FLOATS_PER_VERTEX));
+            uploadScratch = MemoryUtil.memAllocFloat(Math.max(floatCount, INITIAL_QUAD_CAPACITY * 6 * FLOATS_PER_VERTEX));
         }
         uploadScratch.clear();
-        uploadScratch.put(batchVerts, 0, batchFloatCount).flip();
-        GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, 0L, uploadScratch);
+        uploadScratch.put(verts, 0, floatCount).flip();
+        int firstVertex = vboWriteOffsetFloats / FLOATS_PER_VERTEX;
+        GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, (long) vboWriteOffsetFloats * Float.BYTES, uploadScratch);
+        vboWriteOffsetFloats += floatCount;
 
-        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vertCount);
-        batchFloatCount = 0;
+        GL11.glDrawArrays(GL11.GL_TRIANGLES, firstVertex, vertCount);
+    }
+
+    private void invalidatePipelineCache() {
+        pipelineBound = false;
+        lastAdditiveSet = false;
+        lastBoundTex = 0;
+        mvpDirty = true;
     }
 
     // ==================== 文本与平滑字形 ====================
@@ -486,14 +650,25 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         int alpha255 = Math.max(0, Math.min(255, (int) (alpha * 255f)));
         int argb = (alpha255 << 24) | (rgb & 0xFFFFFF);
 
-        // 1. 阴影（最底层）
+        // 之前如有非字形几何（行光晕/轨迹等）先冲出，确保它们始终位于字形阴影下方
+        if (batchFloatCount > 0) {
+            flushBatch();
+        }
+        // 跨图集页时按 阴影→光晕→本体 顺序收掉上一页（正常整行落在同一页，0 次中断）
+        if ((!shadowBucket.isEmpty() && shadowBucket.texId != inkPage.texId)
+                || (!inkBucket.isEmpty() && inkBucket.texId != inkPage.texId)
+                || (glowPage != null && !glowBucket.isEmpty() && glowBucket.texId != glowPage.texId)) {
+            flushGlyphBuckets();
+        }
+
+        // 1. 阴影（最底层，全部字形合批）
         int shadowArgb = ((int) (alpha255 * SHADOW_STRENGTH) & 0xFF) << 24;
-        emitTransformedQuad(inkPage.texId, false,
+        appendTransformedQuad(shadowBucket, inkPage.texId,
                 qLeft + SHADOW_OFFSET_PX, qTop + SHADOW_OFFSET_Y_PX,
                 qRight + SHADOW_OFFSET_PX, qBottom + SHADOW_OFFSET_Y_PX,
                 cx, cy, cos, sin, s, u0, v0, u1, v1, shadowArgb);
 
-        // 2. 加色晕层
+        // 2. 加色晕层（中间层，全部字形合批）
         if (glowPage != null) {
             float gInv = 1f / glowCell.scale;
             float gLeft = x - glowCell.inkX * gInv;
@@ -505,13 +680,13 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
             float gu1 = (glowCell.x + glowCell.w) / pageF - halfTexel;
             float gv1 = (glowCell.y + glowCell.h) / pageF - halfTexel;
             int glowArgb = (alpha255 << 24) | 0xFFFFFF;
-            emitTransformedQuad(glowPage.texId, true,
+            appendTransformedQuad(glowBucket, glowPage.texId,
                     gLeft, gTop, gRight, gBottom,
                     cx, cy, cos, sin, s, gu0, gv0, gu1, gv1, glowArgb);
         }
 
-        // 3. 墨格本体
-        emitTransformedQuad(inkPage.texId, false,
+        // 3. 墨格本体（最顶层，全部字形合批）
+        appendTransformedQuad(inkBucket, inkPage.texId,
                 qLeft, qTop, qRight, qBottom,
                 cx, cy, cos, sin, s, u0, v0, u1, v1, argb);
 
@@ -565,6 +740,35 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
                 left, top, right, bottom, cx, cy, cos, sin, s,
                 cell.x / pageF + halfTexel, cell.y / pageF + halfTexel,
                 (cell.x + cell.w) / pageF - halfTexel, (cell.y + cell.h) / pageF - halfTexel,
+                argb);
+    }
+
+    private static void appendTransformedQuad(QuadBucket bucket, int texId,
+                                              float left, float top, float right, float bottom,
+                                              float cx, float cy, float cos, float sin, float s,
+                                              float u0, float v0, float u1, float v1, int argb) {
+        if (cos == 1f && sin == 0f && s == 1f) {
+            bucket.appendQuad(texId,
+                    left, top, u0, v0,
+                    left, bottom, u0, v1,
+                    right, bottom, u1, v1,
+                    right, top, u1, v0,
+                    argb);
+            return;
+        }
+        float x0 = rx(left, top, cx, cy, cos, sin, s);
+        float y0 = ry(left, top, cx, cy, cos, sin, s);
+        float x1 = rx(left, bottom, cx, cy, cos, sin, s);
+        float y1 = ry(left, bottom, cx, cy, cos, sin, s);
+        float x2 = rx(right, bottom, cx, cy, cos, sin, s);
+        float y2 = ry(right, bottom, cx, cy, cos, sin, s);
+        float x3 = rx(right, top, cx, cy, cos, sin, s);
+        float y3 = ry(right, top, cx, cy, cos, sin, s);
+        bucket.appendQuad(texId,
+                x0, y0, u0, v0,
+                x1, y1, u0, v1,
+                x2, y2, u1, v1,
+                x3, y3, u1, v0,
                 argb);
     }
 
@@ -631,21 +835,23 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         }
         if (rowGlowTex == null || rowGlowTex.capW < w || rowGlowTex.capH < h) {
             try {
-                flushBatch();
+                flushAll();
                 if (rowGlowTex != null) {
                     rowGlowTex.delete();
                 }
                 rowGlowTex = GlTex.allocate(nextPow2(w), nextPow2(h), true);
                 rowGlowKey = null;
+                invalidatePipelineCache();
             } catch (Throwable t) {
                 rowGlowError = true;
                 return;
             }
         }
         if (!key.equals(rowGlowKey)) {
-            flushBatch();
+            flushAll();
             rowGlowTex.uploadArgbSub(w, h, px);
             rowGlowKey = key;
+            invalidatePipelineCache();
         }
 
         float textW = RowGlowSprite.textWidth();
@@ -757,7 +963,7 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         if (gpu && picture == null || !gpu && (pxAbgr == null || pxAbgr.length < w * h)) {
             return false;
         }
-        flushBatch();
+        flushAll();
         try {
             GlTex tex = trailCanvasTex[slot];
             if (tex == null || tex.capW < w || tex.capH < h) {
@@ -771,11 +977,13 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
                 boolean ok = sonnet
                         ? SkijaTrailRenderer.renderSonnet(picture, w, h, tex, tex.id, tex.capW, tex.capH)
                         : SkijaTrailRenderer.render(picture, w, h, tex.id, tex.capW, tex.capH, slot);
+                invalidatePipelineCache();
                 if (!ok) {
                     return false;
                 }
             } else {
                 tex.uploadAbgrSub(w, h, pxAbgr);
+                invalidatePipelineCache();
             }
 
             int argb = (Math.min(255, (int) (Math.min(1f, alpha) * 255f)) << 24) | 0xFFFFFF;
@@ -787,7 +995,7 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
                     planeX + planeW, planeY + planeH, uMax, vMax,
                     planeX + planeW, planeY, uMax, 0f,
                     argb);
-            flushBatch();
+            flushAll();
             return true;
         } catch (Throwable t) {
             if (gpu) {

@@ -17,10 +17,13 @@ import java.lang.reflect.Field;
  */
 public final class ShaderPackProbe {
 
+    private static final long REFRESH_INTERVAL_NANOS = 250_000_000L;
+
     private static volatile boolean active;
     private static volatile boolean probed;
+    private static long lastRefreshNanos;
 
-    private static volatile MethodHandle irisGetInstance;
+    private static volatile Object irisApiInstance;
     private static volatile MethodHandle irisPackInUse;
     private static volatile Field optifineShaderPackLoaded;
     private static boolean resolved;
@@ -28,8 +31,13 @@ public final class ShaderPackProbe {
     private ShaderPackProbe() {
     }
 
-    /** 帧头刷新本帧光影状态缓存。 */
+    /** 节流刷新光影状态缓存（光影切换是低频动作，每 250ms 探测一次即可避免每帧反射开销）。 */
     public static void refresh() {
+        long now = System.nanoTime();
+        if (probed && now - lastRefreshNanos < REFRESH_INTERVAL_NANOS) {
+            return;
+        }
+        lastRefreshNanos = now;
         active = probePackInUse();
         probed = true;
     }
@@ -37,6 +45,7 @@ public final class ShaderPackProbe {
     /** 本帧光影包是否在用。 */
     public static boolean isActive() {
         if (!probed) {
+            lastRefreshNanos = System.nanoTime();
             active = probePackInUse();
             probed = true;
         }
@@ -46,16 +55,15 @@ public final class ShaderPackProbe {
     private static boolean probePackInUse() {
         resolve();
         MethodHandle irisHandle = irisPackInUse;
-        MethodHandle irisInst = irisGetInstance;
-        if (irisHandle != null && irisInst != null) {
+        Object api = irisApiInstance;
+        if (irisHandle != null && api != null) {
             try {
-                Object api = irisInst.invoke();
-                if (api != null && (boolean) irisHandle.invoke(api)) {
+                if ((boolean) irisHandle.invokeExact(api)) {
                     return true;
                 }
             } catch (Throwable t) {
                 irisPackInUse = null;
-                irisGetInstance = null;
+                irisApiInstance = null;
             }
         }
         Field ofField = optifineShaderPackLoaded;
@@ -81,10 +89,15 @@ public final class ShaderPackProbe {
             try {
                 Class<?> api = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
                 MethodHandles.Lookup lookup = MethodHandles.publicLookup();
-                irisGetInstance = lookup.findStatic(api, "getInstance", MethodType.methodType(api));
-                irisPackInUse = lookup.findVirtual(api, "isShaderPackInUse", MethodType.methodType(boolean.class));
+                MethodHandle getInst = lookup.findStatic(api, "getInstance", MethodType.methodType(api));
+                Object inst = getInst.invoke();
+                if (inst != null) {
+                    irisApiInstance = inst;
+                    irisPackInUse = lookup.findVirtual(api, "isShaderPackInUse", MethodType.methodType(boolean.class))
+                            .asType(MethodType.methodType(boolean.class, Object.class));
+                }
             } catch (Throwable ignored) {
-                irisGetInstance = null;
+                irisApiInstance = null;
                 irisPackInUse = null;
             }
             for (String className : new String[] {"shadersmod.client.Shaders", "net.optifine.shaders.Shaders"}) {

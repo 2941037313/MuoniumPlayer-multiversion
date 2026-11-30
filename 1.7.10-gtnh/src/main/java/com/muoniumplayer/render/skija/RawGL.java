@@ -80,6 +80,10 @@ public final class RawGL {
     public static final int GL_BLEND_EQUATION_RGB = 0x8009;
     public static final int GL_BLEND_EQUATION_ALPHA = 0x883D;
     public static final int GL_BLEND_COLOR = 0x8005;
+    public static final int GL_CONSTANT_COLOR = 0x8001;
+    public static final int GL_ONE_MINUS_CONSTANT_COLOR = 0x8002;
+    public static final int GL_CONSTANT_ALPHA = 0x8003;
+    public static final int GL_ONE_MINUS_CONSTANT_ALPHA = 0x8004;
 
     public static final int GL_DEPTH_TEST = 0x0B71;
     public static final int GL_DEPTH_WRITEMASK = 0x0B72;
@@ -90,6 +94,8 @@ public final class RawGL {
     public static final int GL_CULL_FACE_MODE = 0x0B45;
     public static final int GL_FRONT_FACE = 0x0B46;
 
+    public static final int GL_ALWAYS = 0x0207;
+    public static final int GL_KEEP = 0x1E00;
     public static final int GL_STENCIL_TEST = 0x0B90;
     public static final int GL_STENCIL_WRITEMASK = 0x0B98;
     public static final int GL_STENCIL_FUNC = 0x0B92;
@@ -122,6 +128,7 @@ public final class RawGL {
     public static final int GL_LOGIC_OP_MODE = 0x0BF0;
     public static final int GL_DITHER = 0x0BD0;
     public static final int GL_MULTISAMPLE = 0x809D;
+    public static final int GL_SAMPLES = 0x80A9;
     public static final int GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
     public static final int GL_PROGRAM_POINT_SIZE = 0x8642;
     public static final int GL_RASTERIZER_DISCARD = 0x8C89;
@@ -367,6 +374,10 @@ public final class RawGL {
         MH_GL_BIND_SAMPLER = find(lookup, c33, "glBindSampler", MethodType.methodType(void.class, int.class, int.class));
     }
 
+    private static final boolean STRICT_GL_ERRORS = Boolean.getBoolean("muonium.skija.strictGlErrors");
+    private static final int BACKDROP_ERROR_VERIFY_CALLS = 8;
+    private static int backdropErrorChecksRemaining = BACKDROP_ERROR_VERIFY_CALLS;
+
     private static volatile boolean capsProbed;
     private static boolean capGl30;
     private static boolean capGl31;
@@ -507,6 +518,30 @@ public final class RawGL {
         } catch (Throwable t) {
             throw rethrow(t);
         }
+    }
+
+    /**
+     * 专供 {@code GlassBackdrop} 稳态热路径使用的节流错误检查：
+     * 首次建立与每次重新分配纹理/FBO 后的前几次采集走真实 {@link #glGetError()} 验证，
+     * 验证通过后稳态下直接返回 {@link #GL_NO_ERROR}，避免在 NVIDIA + 光影下每秒触发上百次
+     * 驱动管线同步停顿（可通过 {@code -Dmuonium.skija.strictGlErrors=true} 强制逐帧检查）。
+     */
+    public static int glGetErrorBackdrop() {
+        if (STRICT_GL_ERRORS) {
+            return glGetError();
+        }
+        if (backdropErrorChecksRemaining > 0) {
+            int err = glGetError();
+            if (err == GL_NO_ERROR) {
+                backdropErrorChecksRemaining--;
+            }
+            return err;
+        }
+        return GL_NO_ERROR;
+    }
+
+    public static void rearmBackdropErrorChecks() {
+        backdropErrorChecksRemaining = BACKDROP_ERROR_VERIFY_CALLS;
     }
 
     public static String glGetString(int name) {
@@ -759,6 +794,7 @@ public final class RawGL {
 
     public static void glTexImage2D(int target, int level, int internalformat, int width, int height,
                                     int border, int format, int type, ByteBuffer pixels) {
+        backdropErrorChecksRemaining = BACKDROP_ERROR_VERIFY_CALLS;
         try {
             MH_GL_TEX_IMAGE_2D.invokeExact(target, level, internalformat, width, height, border, format, type, pixels);
         } catch (Throwable t) {
@@ -993,6 +1029,7 @@ public final class RawGL {
     }
 
     public static void glFramebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
+        backdropErrorChecksRemaining = BACKDROP_ERROR_VERIFY_CALLS;
         try {
             MH_GL_FRAMEBUFFER_TEXTURE_2D.invokeExact(target, attachment, textarget, texture, level);
         } catch (Throwable t) {

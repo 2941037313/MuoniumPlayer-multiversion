@@ -118,7 +118,8 @@ tasks.named('compileJava', JavaCompile).configure {
             if (rel.startsWith('com/muoniumplayer/mixin/')) return
             byte[] bytes = f.bytes
 
-            boolean routeToRawGl = rel.startsWith('com/muoniumplayer/render/skija/GlassBackdrop') ||
+            boolean isGlassBackdrop = rel.startsWith('com/muoniumplayer/render/skija/GlassBackdrop')
+            boolean routeToRawGl = isGlassBackdrop ||
                     rel.startsWith('com/muoniumplayer/render/skija/SkijaTrailRenderer')
             if (routeToRawGl && new String(bytes, 'ISO-8859-1').contains('org/lwjgl/opengl/GL')) {
                 def crRaw = new org.objectweb.asm.ClassReader(bytes)
@@ -138,7 +139,9 @@ tasks.named('compileJava', JavaCompile).configure {
                                         && owner.startsWith('org/lwjgl/opengl/GL')
                                         && owner != 'org/lwjgl/opengl/GL') {
                                     changed[0] = true
-                                    super.visitMethodInsn(opcode, rawGlOwner, mName, mDesc, false)
+                                    String targetName = (isGlassBackdrop && mName == 'glGetError' && mDesc == '()I')
+                                            ? 'glGetErrorBackdrop' : mName
+                                    super.visitMethodInsn(opcode, rawGlOwner, targetName, mDesc, false)
                                     return
                                 }
                                 super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface)

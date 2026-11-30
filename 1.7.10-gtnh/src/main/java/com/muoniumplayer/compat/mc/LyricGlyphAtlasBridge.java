@@ -10,20 +10,57 @@ import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * {@link LyricGlyphAtlas.Host} 的 GTNH 1.7.10 原生 OpenGL 3.2 Core-Profile 实现。
  *
  * <p>不经 1.7.10 固定管线 {@code DynamicTexture}，直接管理 RGBA8 GL 纹理页 +
  * 完整安全三线性 mip 链（解钳 MAX_LEVEL/MAX_LOD → 生成 → 读回自检，失败永久降级 LINEAR），
- * 并在所有上传窗口内保存/恢复 GL_TEXTURE_BINDING_2D 与 GL_PIXEL_UNPACK_* 状态以兼容 Angelica。</p>
+ * 并在所有上传窗口内保存/恢复 GL_TEXTURE_BINDING_2D 与 GL_PIXEL_UNPACK_* 状态以兼容 Angelica。
+ * 同帧多个新字形上传时将 {@code glGenerateMipmap} 延迟合批到绘制前按页最多执行一次。</p>
  */
 @Lwjgl3Aware
 final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
 
     static final LyricGlyphAtlasBridge INSTANCE = new LyricGlyphAtlasBridge();
+    private static final List<PageHandle> DIRTY_MIP_PAGES = new ArrayList<>(4);
+    private static ByteBuffer uploadScratch;
 
     private LyricGlyphAtlasBridge() {
+    }
+
+    /** 刷新本帧所有新上传过字形的图集页 mipmap 链（每页每帧最多生成一次）。 */
+    static void flushDirtyMipmaps() {
+        if (DIRTY_MIP_PAGES.isEmpty()) {
+            return;
+        }
+        int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        try {
+            for (int i = 0, n = DIRTY_MIP_PAGES.size(); i < n; i++) {
+                PageHandle page = DIRTY_MIP_PAGES.get(i);
+                if (page != null && page.mipDirty && page.texId != 0 && page.mipTop > 0) {
+                    GL11.glBindTexture(GL11.GL_TEXTURE_2D, page.texId);
+                    GL30.glGenerateMipmap(GL11.GL_TEXTURE_2D);
+                    page.mipDirty = false;
+                }
+            }
+        } finally {
+            DIRTY_MIP_PAGES.clear();
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
+        }
+    }
+
+    private static ByteBuffer ensureUploadScratch(int bytes) {
+        if (uploadScratch == null || uploadScratch.capacity() < bytes) {
+            if (uploadScratch != null) {
+                MemoryUtil.memFree(uploadScratch);
+            }
+            uploadScratch = MemoryUtil.memAlloc(Math.max(bytes, 64 * 1024));
+        }
+        uploadScratch.clear();
+        return uploadScratch;
     }
 
     @Override
@@ -55,6 +92,7 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
         final int width;
         final int height;
         final int mipTop;
+        boolean mipDirty;
 
         PageHandle(int width, int height) {
             this.width = width;
@@ -123,7 +161,7 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
             int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
             int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
 
-            ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
+            ByteBuffer buf = ensureUploadScratch(w * h * 4);
             try {
                 int count = w * h;
                 for (int i = 0; i < count; i++) {
@@ -146,11 +184,11 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, texId);
                 GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, x, y, w, h,
                         GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
-                if (mipTop > 0) {
-                    GL30.glGenerateMipmap(GL11.GL_TEXTURE_2D);
+                if (mipTop > 0 && !mipDirty) {
+                    mipDirty = true;
+                    DIRTY_MIP_PAGES.add(this);
                 }
             } finally {
-                MemoryUtil.memFree(buf);
                 GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
                 GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
                 GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
@@ -163,6 +201,7 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
         }
 
         void delete() {
+            mipDirty = false;
             if (texId != 0) {
                 GL11.glDeleteTextures(texId);
                 texId = 0;

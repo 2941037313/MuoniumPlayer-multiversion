@@ -30,8 +30,26 @@ import java.util.Arrays;
 public final class SkijaHost {
 
     private static final String TAG = "[MuoniumPlayer/SkijaHost] ";
-    private static final boolean DEBUG_DRAW_DIRECT = Boolean.getBoolean("muonium.skija.drawDirect");
+    /**
+     * GTNH 1.7.10 默认采用「HUD 缓存直画 + GuiScreen 缓存离屏」混合策略：
+     * <ul>
+     *   <li>游戏内 HUD 渲染（{@code currentScreen == null}）：直接复用包装主 FBO 的 Skia Surface
+     *       绘制，省去每帧全屏离屏清屏、离屏 flush、makeImageSnapshot 与二次全屏合成；</li>
+     *   <li>界面渲染（{@code NCMScreen} / {@code HudStudioScreen} 等）：保留离屏层以 100% 兼容
+     *       {@link #snapshotContent} 转场快照与界面内 backdropBlur，同时复用主 FBO 合成 Surface。</li>
+     * </ul>
+     * 可通过 {@code -Dmuonium.skija.drawDirect=true} 全局强制直画，或
+     * {@code -Dmuonium.skija.offscreen=true} / {@code -Dmuonium.skija.drawDirect=false} 全局强制离屏；
+     * 若主 FBO 为 MSAA 或包装失败也会自动无缝回退离屏。
+     */
+    private static final boolean FORCE_DRAW_DIRECT =
+            "true".equalsIgnoreCase(System.getProperty("muonium.skija.drawDirect"));
+    private static final boolean FORCE_OFFSCREEN = Boolean.getBoolean("muonium.skija.offscreen")
+            || "false".equalsIgnoreCase(System.getProperty("muonium.skija.drawDirect"));
     private static final boolean LEGACY_OFFSCREEN = Boolean.getBoolean("muonium.skija.legacyOffscreen");
+    private static final boolean FULL_SNAPSHOT = Boolean.getBoolean("muonium.skija.fullSnapshot");
+    private static final boolean PROFILE = Boolean.getBoolean("muonium.skija.profile");
+    private static final long PROFILE_WINDOW_NANOS = 2_000_000_000L;
     private static final long RESUME_INTERVAL_NANOS = 20L * 1_000_000_000L;
 
     private static DirectContext context;
@@ -65,6 +83,26 @@ public final class SkijaHost {
     private static float lastImmediateBackdropFrameTime = Float.NaN;
     private static BackendRenderTarget directTarget;
     private static Surface directSurface;
+
+    // 复用包装主 FBO 的合成目标，避免每帧新建/销毁 native BackendRenderTarget 与 Surface
+    private static BackendRenderTarget compositeTarget;
+    private static Surface compositeSurface;
+    private static int compositeFbo = -1;
+    private static int compositeWidth;
+    private static int compositeHeight;
+
+    // 可选轻量耗时统计（-Dmuonium.skija.profile=true 时启用，关闭时零开销）
+    private static long profWindowStartNs;
+    private static int profFrames;
+    private static long profCaptureNs;
+    private static long profBackdropNs;
+    private static long profDrawNs;
+    private static long profCompositeNs;
+    private static long profRestoreNs;
+    private static long profDrawStartNs;
+    private static int profWorldFrames;
+    private static long profWorldLyricsNs;
+    private static boolean frameUsedDirect;
 
     private SkijaHost() {
     }
@@ -154,16 +192,19 @@ public final class SkijaHost {
                 }
             }
 
+            long t0 = PROFILE ? System.nanoTime() : 0L;
             savedFbo = RawGL.glGetInteger(RawGL.GL_DRAW_FRAMEBUFFER_BINDING);
             RawGL.glGetIntegerv(RawGL.GL_VIEWPORT, SAVED_VIEWPORT);
-            // 先完整拍摄原始驱动状态，再跑 GlassBackdrop（即使 GlassBackdrop 修改状态或抛错也能完整复原）
-            SNAPSHOT.capture(coreProfile, savedFbo);
+            // 先拍摄原始驱动状态，再跑 GlassBackdrop（即使 GlassBackdrop 修改状态或抛错也能完整复原）
+            SNAPSHOT.capture(coreProfile, savedFbo, FULL_SNAPSHOT);
+            long t1 = PROFILE ? System.nanoTime() : 0L;
 
             float frameTime = partialTickOf(client);
             if (frameTime != lastImmediateBackdropFrameTime) {
                 GlassBackdrop.captureNow(savedFbo, pixelWidth, pixelHeight, false);
                 lastImmediateBackdropFrameTime = frameTime;
             }
+            long t2 = PROFILE ? System.nanoTime() : 0L;
 
             context.resetAll();
             resetPixelUnpackLayout();
@@ -172,9 +213,16 @@ public final class SkijaHost {
             frameGuiHeight = guiHeight;
             frameGuiScale = (double) pixelWidth / (double) guiWidth;
 
-            if (DEBUG_DRAW_DIRECT) {
+            frameUsedDirect = false;
+            boolean wantDirect = !FORCE_OFFSCREEN
+                    && (FORCE_DRAW_DIRECT || client.currentScreen == null);
+            if (wantDirect) {
                 canvas = beginDirect(pixelWidth, pixelHeight);
-            } else {
+                if (canvas != null) {
+                    frameUsedDirect = true;
+                }
+            }
+            if (canvas == null) {
                 canvas = beginOffscreen(pixelWidth, pixelHeight);
             }
             if (canvas == null) {
@@ -189,12 +237,21 @@ public final class SkijaHost {
             inFrame = true;
             SkijaGfx.beginFrame();
             SkijaClip.resetFrame();
+            if (PROFILE) {
+                profCaptureNs += (t1 - t0);
+                profBackdropNs += (t2 - t1);
+                profDrawStartNs = System.nanoTime();
+            }
             return canvas;
         } catch (Throwable t) {
             inFrame = false;
             canvas = null;
             try {
-                closeDirect();
+                if (!frameUsedDirect) {
+                    closeDirect();
+                } else {
+                    directSurface = null;
+                }
             } finally {
                 restoreMinecraftState();
             }
@@ -317,16 +374,10 @@ public final class SkijaHost {
     }
 
     private static Canvas beginDirect(int pixelWidth, int pixelHeight) {
-        BackendRenderTarget target = BackendRenderTarget.makeGL(
-                pixelWidth, pixelHeight, 0, 0, savedFbo, FramebufferFormat.GR_GL_RGBA8);
-        Surface s = Surface.wrapBackendRenderTarget(context, target, SurfaceOrigin.BOTTOM_LEFT,
-                ColorType.RGBA_8888, ColorSpace.getSRGB());
+        Surface s = ensureMainSurface(savedFbo, pixelWidth, pixelHeight, true);
         if (s == null) {
-            target.close();
-            fail("直连模式 wrapBackendRenderTarget 返回 null", null);
             return null;
         }
-        directTarget = target;
         directSurface = s;
         return s.getCanvas();
     }
@@ -336,43 +387,152 @@ public final class SkijaHost {
             return;
         }
         inFrame = false;
+        long tDrawEnd = PROFILE ? System.nanoTime() : 0L;
+        long tCompEnd = tDrawEnd;
         try {
             GlassEdgeBatch.abandonIfOpen();
             SkijaGfx.restoreDepthTo(0);
             SkijaGfx.endFrame();
             SkijaClip.resetFrame();
             canvas.restore();
-            if (DEBUG_DRAW_DIRECT) {
+            if (frameUsedDirect) {
                 context.flushAndSubmit(directSurface);
             } else {
                 composite();
+            }
+            if (PROFILE) {
+                tCompEnd = System.nanoTime();
             }
         } catch (Throwable t) {
             fail("endFrame 失败", t);
         } finally {
             canvas = null;
+            long tRestStart = PROFILE ? System.nanoTime() : 0L;
             try {
-                closeDirect();
+                if (!frameUsedDirect) {
+                    closeDirect();
+                } else {
+                    directSurface = null;
+                }
             } finally {
                 restoreMinecraftState();
+            }
+            if (PROFILE) {
+                long tRestEnd = System.nanoTime();
+                profDrawNs += (tDrawEnd - profDrawStartNs);
+                profCompositeNs += (tCompEnd - tDrawEnd);
+                profRestoreNs += (tRestEnd - tRestStart);
+                profFrames++;
+                maybeLogProfile(tRestEnd);
             }
         }
     }
 
+    private static Surface ensureMainSurface(int fbo, int width, int height, boolean requireNonMsaa) {
+        if (compositeSurface != null && compositeFbo == fbo
+                && compositeWidth == width && compositeHeight == height) {
+            return compositeSurface;
+        }
+        if (requireNonMsaa) {
+            int samples = RawGL.glGetInteger(RawGL.GL_SAMPLES);
+            if (samples > 0) {
+                return null;
+            }
+        }
+        closeComposite();
+        BackendRenderTarget target = BackendRenderTarget.makeGL(
+                width, height, 0, 0, fbo, FramebufferFormat.GR_GL_RGBA8);
+        Surface surface = Surface.wrapBackendRenderTarget(context, target,
+                SurfaceOrigin.BOTTOM_LEFT, ColorType.RGBA_8888, ColorSpace.getSRGB());
+        if (surface == null) {
+            target.close();
+            return null;
+        }
+        compositeTarget = target;
+        compositeSurface = surface;
+        compositeFbo = fbo;
+        compositeWidth = width;
+        compositeHeight = height;
+        return surface;
+    }
+
+    private static void closeComposite() {
+        if (compositeSurface != null) {
+            compositeSurface.close();
+            compositeSurface = null;
+        }
+        if (compositeTarget != null) {
+            compositeTarget.close();
+            compositeTarget = null;
+        }
+        compositeFbo = -1;
+        compositeWidth = 0;
+        compositeHeight = 0;
+    }
+
     private static void composite() {
         context.flush(offscreen);
-        try (Image snapshot = offscreen.makeImageSnapshot();
-             BackendRenderTarget mcTarget = BackendRenderTarget.makeGL(
-                     offscreenWidth, offscreenHeight, 0, 0, savedFbo,
-                     FramebufferFormat.GR_GL_RGBA8);
-             Surface mcSurface = Surface.wrapBackendRenderTarget(context, mcTarget,
-                     SurfaceOrigin.BOTTOM_LEFT, ColorType.RGBA_8888, ColorSpace.getSRGB())) {
-            if (snapshot == null || mcSurface == null) {
+        Surface mcSurface = ensureMainSurface(savedFbo, offscreenWidth, offscreenHeight, false);
+        if (mcSurface == null) {
+            return;
+        }
+        try (Image snapshot = offscreen.makeImageSnapshot()) {
+            if (snapshot == null) {
                 return;
             }
             mcSurface.getCanvas().drawImage(snapshot, 0f, 0f);
             context.flushAndSubmit(mcSurface);
         }
+    }
+
+    public static boolean isProfiling() {
+        return PROFILE;
+    }
+
+    public static void recordWorldLyricsNanos(long elapsedNanos) {
+        if (!PROFILE) {
+            return;
+        }
+        profWorldFrames++;
+        profWorldLyricsNs += elapsedNanos;
+    }
+
+    private static void maybeLogProfile(long nowNs) {
+        if (profWindowStartNs == 0L) {
+            profWindowStartNs = nowNs;
+            return;
+        }
+        long elapsedNs = nowNs - profWindowStartNs;
+        if (elapsedNs < PROFILE_WINDOW_NANOS || profFrames <= 0) {
+            return;
+        }
+        double inv = 1.0 / (profFrames * 1_000_000.0);
+        double cap = profCaptureNs * inv;
+        double bg = profBackdropNs * inv;
+        double drw = profDrawNs * inv;
+        double cmp = profCompositeNs * inv;
+        double rst = profRestoreNs * inv;
+        double tot = cap + bg + drw + cmp + rst;
+        double wl = profWorldFrames > 0 ? (profWorldLyricsNs / (profWorldFrames * 1_000_000.0)) : 0.0;
+        double wallFps = profFrames / (elapsedNs / 1_000_000_000.0);
+        int mcFps = -1;
+        try {
+            mcFps = MinecraftAccessor.muonium$getDebugFPS();
+        } catch (Throwable ignored) {
+        }
+        log(String.format(java.util.Locale.ROOT,
+                "profile (%d frames, mcFps=%d, skijaFps=%.1f, frameMs=%.2f): muonium=%.3fms [snap=%.3f backdrop=%.3f draw=%.3f comp=%.3f restore=%.3f] | worldLyrics=%.3fms (%d) | glassCaptures=%d",
+                profFrames, mcFps, wallFps, 1000.0 / Math.max(0.1, wallFps),
+                tot, cap, bg, drw, cmp, rst, wl, profWorldFrames, GlassBackdrop.captures()));
+        profWindowStartNs = nowNs;
+        profFrames = 0;
+        profCaptureNs = 0L;
+        profBackdropNs = 0L;
+        profDrawNs = 0L;
+        profCompositeNs = 0L;
+        profRestoreNs = 0L;
+        profWorldFrames = 0;
+        profWorldLyricsNs = 0L;
     }
 
     /**
@@ -385,17 +545,20 @@ public final class SkijaHost {
      * PixelStore 解包/打包参数。</p>
      */
     private static final class GlSnapshot {
+        private static final int HUD_UNITS = 8;
         private static final int MAX_UNITS = 16;
         private static final int MAX_UBO_SLOTS = 8;
         private static final int MAX_DRAW_BUFFERS = 8;
 
         private boolean limitsQueried;
-        private int unitCount = 12;
+        private int hudUnitCount = HUD_UNITS;
+        private int fullUnitCount = 12;
         private int uboSlotCount;
         private int maxDrawBuffers = 1;
 
         private boolean valid;
         private boolean capturedCoreProfile;
+        private boolean capturedFullMode;
         private int drawFramebuffer;
         private int readFramebuffer;
         private int readBuffer;
@@ -406,14 +569,17 @@ public final class SkijaHost {
         private int program;
         private int vertexArray;
         private int arrayBuffer;
+        private boolean saveElementArrayBuffer;
         private int elementArrayBuffer;
         private int pixelUnpackBuffer;
         private int pixelPackBuffer;
+        private int capturedUboSlots;
         private int uniformBuffer;
         private final int[] uboBuffers = new int[MAX_UBO_SLOTS];
         private final long[] uboStarts = new long[MAX_UBO_SLOTS];
         private final long[] uboSizes = new long[MAX_UBO_SLOTS];
 
+        private int capturedUnitCount;
         private int activeTexture;
         private final int[] boundTextures = new int[MAX_UNITS];
         private final int[] boundSamplers = new int[MAX_UNITS];
@@ -426,6 +592,7 @@ public final class SkijaHost {
         private int blendDstAlpha;
         private int blendEquationRgb;
         private int blendEquationAlpha;
+        private boolean saveBlendColor;
         private final float[] blendColor = new float[4];
 
         private boolean depthTest;
@@ -441,6 +608,7 @@ public final class SkijaHost {
         private final int[] scissorBox = new int[4];
 
         private boolean stencilTest;
+        private boolean stencilSavedFull;
         private int stencilWriteMaskFront;
         private int stencilFuncFront;
         private int stencilRefFront;
@@ -460,10 +628,12 @@ public final class SkijaHost {
         private final float[] clearColor = new float[4];
 
         private boolean polygonOffsetFill;
+        private boolean savePolygonOffset;
         private final float[] polygonOffset = new float[2];
         private final int[] polygonMode = new int[2];
 
         private boolean colorLogicOp;
+        private boolean saveLogicOp;
         private int logicOpMode;
 
         private boolean dither;
@@ -493,10 +663,12 @@ public final class SkijaHost {
             try {
                 int maxUnits = RawGL.glGetInteger(RawGL.GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS);
                 if (maxUnits > 0) {
-                    unitCount = Math.min(MAX_UNITS, maxUnits);
+                    hudUnitCount = Math.min(HUD_UNITS, maxUnits);
+                    fullUnitCount = Math.min(MAX_UNITS, maxUnits);
                 }
             } catch (Throwable ignored) {
-                unitCount = 12;
+                hudUnitCount = HUD_UNITS;
+                fullUnitCount = 12;
             }
             if (RawGL.hasUniformBuffers()) {
                 try {
@@ -521,35 +693,58 @@ public final class SkijaHost {
             }
         }
 
-        void capture(boolean isCore, int currentDrawFbo) {
+        private static boolean isConstantBlendFactor(int factor) {
+            return factor == RawGL.GL_CONSTANT_COLOR
+                    || factor == RawGL.GL_ONE_MINUS_CONSTANT_COLOR
+                    || factor == RawGL.GL_CONSTANT_ALPHA
+                    || factor == RawGL.GL_ONE_MINUS_CONSTANT_ALPHA;
+        }
+
+        void capture(boolean isCore, int currentDrawFbo, boolean fullMode) {
             valid = false;
             capturedCoreProfile = isCore;
+            capturedFullMode = fullMode;
             queryLimitsOnce();
 
             drawFramebuffer = currentDrawFbo;
             readFramebuffer = RawGL.glGetInteger(RawGL.GL_READ_FRAMEBUFFER_BINDING);
-            readBuffer = RawGL.glGetInteger(RawGL.GL_READ_BUFFER);
-            renderbuffer = RawGL.glGetInteger(RawGL.GL_RENDERBUFFER_BINDING);
-            if (currentDrawFbo == 0) {
-                drawBufferCount = 1;
-                drawBuffers[0] = RawGL.glGetInteger(RawGL.GL_DRAW_BUFFER);
-            } else {
-                drawBufferCount = maxDrawBuffers;
-                for (int i = 0; i < drawBufferCount; i++) {
-                    drawBuffers[i] = RawGL.glGetInteger(RawGL.GL_DRAW_BUFFER0 + i);
+            if (fullMode) {
+                readBuffer = RawGL.glGetInteger(RawGL.GL_READ_BUFFER);
+                renderbuffer = RawGL.glGetInteger(RawGL.GL_RENDERBUFFER_BINDING);
+                if (currentDrawFbo == 0) {
+                    drawBufferCount = 1;
+                    drawBuffers[0] = RawGL.glGetInteger(RawGL.GL_DRAW_BUFFER);
+                } else {
+                    drawBufferCount = maxDrawBuffers;
+                    for (int i = 0; i < drawBufferCount; i++) {
+                        drawBuffers[i] = RawGL.glGetInteger(RawGL.GL_DRAW_BUFFER0 + i);
+                    }
                 }
+            } else {
+                // HUD / Screen 阶段目标恒为单颜色附件 FBO，避免每帧同步查询 8 路 MRT 与 renderbuffer
+                drawBufferCount = 1;
+                drawBuffers[0] = RawGL.glGetInteger(
+                        currentDrawFbo == 0 ? RawGL.GL_DRAW_BUFFER : RawGL.GL_DRAW_BUFFER0);
             }
 
             program = RawGL.glGetInteger(RawGL.GL_CURRENT_PROGRAM);
             vertexArray = RawGL.hasVertexArrays() ? RawGL.glGetInteger(RawGL.GL_VERTEX_ARRAY_BINDING) : 0;
             arrayBuffer = RawGL.glGetInteger(RawGL.GL_ARRAY_BUFFER_BINDING);
-            elementArrayBuffer = RawGL.glGetInteger(RawGL.GL_ELEMENT_ARRAY_BUFFER_BINDING);
+            // Core Profile 下 EBO 绑定属于 VAO 自身状态，恢复 VAO 时驱动自动复原；仅 Compat VAO=0 或完整模式需显式保存
+            saveElementArrayBuffer = fullMode || (!isCore && vertexArray == 0);
+            if (saveElementArrayBuffer) {
+                elementArrayBuffer = RawGL.glGetInteger(RawGL.GL_ELEMENT_ARRAY_BUFFER_BINDING);
+            }
             pixelUnpackBuffer = RawGL.glGetInteger(RawGL.GL_PIXEL_UNPACK_BUFFER_BINDING);
-            pixelPackBuffer = RawGL.glGetInteger(RawGL.GL_PIXEL_PACK_BUFFER_BINDING);
+            if (fullMode) {
+                pixelPackBuffer = RawGL.glGetInteger(RawGL.GL_PIXEL_PACK_BUFFER_BINDING);
+            }
 
-            if (uboSlotCount > 0) {
+            // Angelica FFPUniformBlock 仅占用 UBO 槽 0；HUD 阶段只需保槽 0，省去 7 组 indexed glGetInteger64i
+            capturedUboSlots = uboSlotCount == 0 ? 0 : (fullMode ? uboSlotCount : 1);
+            if (capturedUboSlots > 0) {
                 uniformBuffer = RawGL.glGetInteger(RawGL.GL_UNIFORM_BUFFER_BINDING);
-                for (int i = 0; i < uboSlotCount; i++) {
+                for (int i = 0; i < capturedUboSlots; i++) {
                     int buf = RawGL.glGetIntegeri(RawGL.GL_UNIFORM_BUFFER_BINDING, i);
                     uboBuffers[i] = buf;
                     if (buf != 0) {
@@ -564,7 +759,8 @@ public final class SkijaHost {
 
             boolean samplers = RawGL.hasSamplerObjects();
             activeTexture = RawGL.glGetInteger(RawGL.GL_ACTIVE_TEXTURE);
-            for (int unit = 0; unit < unitCount; unit++) {
+            capturedUnitCount = fullMode ? fullUnitCount : hudUnitCount;
+            for (int unit = 0; unit < capturedUnitCount; unit++) {
                 RawGL.glActiveTexture(RawGL.GL_TEXTURE0 + unit);
                 boundTextures[unit] = RawGL.glGetInteger(RawGL.GL_TEXTURE_BINDING_2D);
                 boundSamplers[unit] = samplers ? RawGL.glGetInteger(RawGL.GL_SAMPLER_BINDING) : 0;
@@ -581,7 +777,12 @@ public final class SkijaHost {
             blendDstAlpha = RawGL.glGetInteger(RawGL.GL_BLEND_DST_ALPHA);
             blendEquationRgb = RawGL.glGetInteger(RawGL.GL_BLEND_EQUATION_RGB);
             blendEquationAlpha = RawGL.glGetInteger(RawGL.GL_BLEND_EQUATION_ALPHA);
-            RawGL.glGetFloatv(RawGL.GL_BLEND_COLOR, blendColor);
+            saveBlendColor = fullMode
+                    || isConstantBlendFactor(blendSrcRgb) || isConstantBlendFactor(blendDstRgb)
+                    || isConstantBlendFactor(blendSrcAlpha) || isConstantBlendFactor(blendDstAlpha);
+            if (saveBlendColor) {
+                RawGL.glGetFloatv(RawGL.GL_BLEND_COLOR, blendColor);
+            }
 
             depthTest = RawGL.glIsEnabled(RawGL.GL_DEPTH_TEST);
             depthMask = RawGL.glGetInteger(RawGL.GL_DEPTH_WRITEMASK) != 0;
@@ -595,43 +796,57 @@ public final class SkijaHost {
             scissor = RawGL.glIsEnabled(RawGL.GL_SCISSOR_TEST);
             RawGL.glGetIntegerv(RawGL.GL_SCISSOR_BOX, scissorBox);
 
+            // 未开启模板测试时跳过 14 次正反双面模板查询，还原时直接复位至 GL 默认值
             stencilTest = RawGL.glIsEnabled(RawGL.GL_STENCIL_TEST);
-            stencilWriteMaskFront = RawGL.glGetInteger(RawGL.GL_STENCIL_WRITEMASK);
-            stencilFuncFront = RawGL.glGetInteger(RawGL.GL_STENCIL_FUNC);
-            stencilRefFront = RawGL.glGetInteger(RawGL.GL_STENCIL_REF);
-            stencilValueMaskFront = RawGL.glGetInteger(RawGL.GL_STENCIL_VALUE_MASK);
-            stencilFailFront = RawGL.glGetInteger(RawGL.GL_STENCIL_FAIL);
-            stencilPassDepthFailFront = RawGL.glGetInteger(RawGL.GL_STENCIL_PASS_DEPTH_FAIL);
-            stencilPassDepthPassFront = RawGL.glGetInteger(RawGL.GL_STENCIL_PASS_DEPTH_PASS);
+            stencilSavedFull = stencilTest || fullMode;
+            if (stencilSavedFull) {
+                stencilWriteMaskFront = RawGL.glGetInteger(RawGL.GL_STENCIL_WRITEMASK);
+                stencilFuncFront = RawGL.glGetInteger(RawGL.GL_STENCIL_FUNC);
+                stencilRefFront = RawGL.glGetInteger(RawGL.GL_STENCIL_REF);
+                stencilValueMaskFront = RawGL.glGetInteger(RawGL.GL_STENCIL_VALUE_MASK);
+                stencilFailFront = RawGL.glGetInteger(RawGL.GL_STENCIL_FAIL);
+                stencilPassDepthFailFront = RawGL.glGetInteger(RawGL.GL_STENCIL_PASS_DEPTH_FAIL);
+                stencilPassDepthPassFront = RawGL.glGetInteger(RawGL.GL_STENCIL_PASS_DEPTH_PASS);
 
-            stencilWriteMaskBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_WRITEMASK);
-            stencilFuncBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_FUNC);
-            stencilRefBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_REF);
-            stencilValueMaskBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_VALUE_MASK);
-            stencilFailBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_FAIL);
-            stencilPassDepthFailBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_PASS_DEPTH_FAIL);
-            stencilPassDepthPassBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_PASS_DEPTH_PASS);
+                stencilWriteMaskBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_WRITEMASK);
+                stencilFuncBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_FUNC);
+                stencilRefBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_REF);
+                stencilValueMaskBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_VALUE_MASK);
+                stencilFailBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_FAIL);
+                stencilPassDepthFailBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_PASS_DEPTH_FAIL);
+                stencilPassDepthPassBack = RawGL.glGetInteger(RawGL.GL_STENCIL_BACK_PASS_DEPTH_PASS);
+            }
 
             RawGL.glGetIntegerv(RawGL.GL_COLOR_WRITEMASK, colorMask);
             RawGL.glGetFloatv(RawGL.GL_COLOR_CLEAR_VALUE, clearColor);
 
             polygonOffsetFill = RawGL.glIsEnabled(RawGL.GL_POLYGON_OFFSET_FILL);
-            polygonOffset[0] = RawGL.glGetFloat(RawGL.GL_POLYGON_OFFSET_FACTOR);
-            polygonOffset[1] = RawGL.glGetFloat(RawGL.GL_POLYGON_OFFSET_UNITS);
-            polygonMode[0] = RawGL.GL_FILL;
-            polygonMode[1] = RawGL.GL_FILL;
-            RawGL.glGetIntegerv(RawGL.GL_POLYGON_MODE, polygonMode);
+            savePolygonOffset = polygonOffsetFill || fullMode;
+            if (savePolygonOffset) {
+                polygonOffset[0] = RawGL.glGetFloat(RawGL.GL_POLYGON_OFFSET_FACTOR);
+                polygonOffset[1] = RawGL.glGetFloat(RawGL.GL_POLYGON_OFFSET_UNITS);
+            }
+            if (fullMode) {
+                polygonMode[0] = RawGL.GL_FILL;
+                polygonMode[1] = RawGL.GL_FILL;
+                RawGL.glGetIntegerv(RawGL.GL_POLYGON_MODE, polygonMode);
+            }
 
             colorLogicOp = RawGL.glIsEnabled(RawGL.GL_COLOR_LOGIC_OP);
-            logicOpMode = RawGL.glGetInteger(RawGL.GL_LOGIC_OP_MODE);
+            saveLogicOp = colorLogicOp || fullMode;
+            if (saveLogicOp) {
+                logicOpMode = RawGL.glGetInteger(RawGL.GL_LOGIC_OP_MODE);
+            }
 
             dither = RawGL.glIsEnabled(RawGL.GL_DITHER);
             multisample = RawGL.glIsEnabled(RawGL.GL_MULTISAMPLE);
-            sampleAlphaToCoverage = RawGL.glIsEnabled(RawGL.GL_SAMPLE_ALPHA_TO_COVERAGE);
             framebufferSrgb = RawGL.hasFramebufferSrgb() && RawGL.glIsEnabled(RawGL.GL_FRAMEBUFFER_SRGB);
             primitiveRestart = RawGL.hasOpenGL31() && RawGL.glIsEnabled(RawGL.GL_PRIMITIVE_RESTART);
-            programPointSize = RawGL.hasOpenGL32() && RawGL.glIsEnabled(RawGL.GL_PROGRAM_POINT_SIZE);
-            rasterizerDiscard = RawGL.hasOpenGL30() && RawGL.glIsEnabled(RawGL.GL_RASTERIZER_DISCARD);
+            if (fullMode) {
+                sampleAlphaToCoverage = RawGL.glIsEnabled(RawGL.GL_SAMPLE_ALPHA_TO_COVERAGE);
+                programPointSize = RawGL.hasOpenGL32() && RawGL.glIsEnabled(RawGL.GL_PROGRAM_POINT_SIZE);
+                rasterizerDiscard = RawGL.hasOpenGL30() && RawGL.glIsEnabled(RawGL.GL_RASTERIZER_DISCARD);
+            }
 
             if (!isCore) {
                 alphaTest = RawGL.glIsEnabled(RawGL.GL_ALPHA_TEST);
@@ -643,8 +858,10 @@ public final class SkijaHost {
             unpackSkipPixels = RawGL.glGetInteger(RawGL.GL_UNPACK_SKIP_PIXELS);
             unpackSkipRows = RawGL.glGetInteger(RawGL.GL_UNPACK_SKIP_ROWS);
             unpackAlignment = RawGL.glGetInteger(RawGL.GL_UNPACK_ALIGNMENT);
-            packRowLength = RawGL.glGetInteger(RawGL.GL_PACK_ROW_LENGTH);
-            packAlignment = RawGL.glGetInteger(RawGL.GL_PACK_ALIGNMENT);
+            if (fullMode) {
+                packRowLength = RawGL.glGetInteger(RawGL.GL_PACK_ROW_LENGTH);
+                packAlignment = RawGL.glGetInteger(RawGL.GL_PACK_ALIGNMENT);
+            }
 
             valid = true;
         }
@@ -654,26 +871,30 @@ public final class SkijaHost {
                 return;
             }
             RawGL.glBindFramebuffer(RawGL.GL_READ_FRAMEBUFFER, readFramebuffer);
-            if (readBuffer != 0 || readFramebuffer == 0) {
+            if (capturedFullMode && (readBuffer != 0 || readFramebuffer == 0)) {
                 RawGL.glReadBuffer(readBuffer);
             }
             RawGL.glBindFramebuffer(RawGL.GL_DRAW_FRAMEBUFFER, drawFramebuffer);
             restoreDrawBuffers();
-            RawGL.glBindRenderbuffer(RawGL.GL_RENDERBUFFER, renderbuffer);
+            if (capturedFullMode) {
+                RawGL.glBindRenderbuffer(RawGL.GL_RENDERBUFFER, renderbuffer);
+            }
 
             RawGL.glUseProgram(program);
             if (RawGL.hasVertexArrays()) {
                 RawGL.glBindVertexArray(vertexArray);
             }
             RawGL.glBindBuffer(RawGL.GL_ARRAY_BUFFER, arrayBuffer);
-            if (!capturedCoreProfile || vertexArray != 0) {
+            if (saveElementArrayBuffer && (!capturedCoreProfile || vertexArray != 0)) {
                 RawGL.glBindBuffer(RawGL.GL_ELEMENT_ARRAY_BUFFER, elementArrayBuffer);
             }
             RawGL.glBindBuffer(RawGL.GL_PIXEL_UNPACK_BUFFER, pixelUnpackBuffer);
-            RawGL.glBindBuffer(RawGL.GL_PIXEL_PACK_BUFFER, pixelPackBuffer);
+            if (capturedFullMode) {
+                RawGL.glBindBuffer(RawGL.GL_PIXEL_PACK_BUFFER, pixelPackBuffer);
+            }
 
-            if (uboSlotCount > 0) {
-                for (int i = 0; i < uboSlotCount; i++) {
+            if (capturedUboSlots > 0) {
+                for (int i = 0; i < capturedUboSlots; i++) {
                     int buf = uboBuffers[i];
                     if (buf != 0 && uboSizes[i] > 0L) {
                         RawGL.glBindBufferRange(RawGL.GL_UNIFORM_BUFFER, i, buf, uboStarts[i], uboSizes[i]);
@@ -685,7 +906,7 @@ public final class SkijaHost {
             }
 
             boolean samplers = RawGL.hasSamplerObjects();
-            for (int unit = 0; unit < unitCount; unit++) {
+            for (int unit = 0; unit < capturedUnitCount; unit++) {
                 RawGL.glActiveTexture(RawGL.GL_TEXTURE0 + unit);
                 if (samplers) {
                     RawGL.glBindSampler(unit, boundSamplers[unit]);
@@ -700,7 +921,9 @@ public final class SkijaHost {
             setEnabled(RawGL.GL_BLEND, blend);
             RawGL.glBlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha);
             RawGL.glBlendEquationSeparate(blendEquationRgb, blendEquationAlpha);
-            RawGL.glBlendColor(blendColor[0], blendColor[1], blendColor[2], blendColor[3]);
+            if (saveBlendColor) {
+                RawGL.glBlendColor(blendColor[0], blendColor[1], blendColor[2], blendColor[3]);
+            }
 
             setEnabled(RawGL.GL_DEPTH_TEST, depthTest);
             RawGL.glDepthMask(depthMask);
@@ -715,40 +938,54 @@ public final class SkijaHost {
             RawGL.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
 
             setEnabled(RawGL.GL_STENCIL_TEST, stencilTest);
-            RawGL.glStencilMaskSeparate(RawGL.GL_FRONT, stencilWriteMaskFront);
-            RawGL.glStencilFuncSeparate(RawGL.GL_FRONT, stencilFuncFront, stencilRefFront, stencilValueMaskFront);
-            RawGL.glStencilOpSeparate(RawGL.GL_FRONT, stencilFailFront, stencilPassDepthFailFront, stencilPassDepthPassFront);
-            RawGL.glStencilMaskSeparate(RawGL.GL_BACK, stencilWriteMaskBack);
-            RawGL.glStencilFuncSeparate(RawGL.GL_BACK, stencilFuncBack, stencilRefBack, stencilValueMaskBack);
-            RawGL.glStencilOpSeparate(RawGL.GL_BACK, stencilFailBack, stencilPassDepthFailBack, stencilPassDepthPassBack);
+            if (stencilSavedFull) {
+                RawGL.glStencilMaskSeparate(RawGL.GL_FRONT, stencilWriteMaskFront);
+                RawGL.glStencilFuncSeparate(RawGL.GL_FRONT, stencilFuncFront, stencilRefFront, stencilValueMaskFront);
+                RawGL.glStencilOpSeparate(RawGL.GL_FRONT, stencilFailFront, stencilPassDepthFailFront, stencilPassDepthPassFront);
+                RawGL.glStencilMaskSeparate(RawGL.GL_BACK, stencilWriteMaskBack);
+                RawGL.glStencilFuncSeparate(RawGL.GL_BACK, stencilFuncBack, stencilRefBack, stencilValueMaskBack);
+                RawGL.glStencilOpSeparate(RawGL.GL_BACK, stencilFailBack, stencilPassDepthFailBack, stencilPassDepthPassBack);
+            } else {
+                RawGL.glStencilMaskSeparate(RawGL.GL_FRONT_AND_BACK, 0xFF);
+                RawGL.glStencilFuncSeparate(RawGL.GL_FRONT_AND_BACK, RawGL.GL_ALWAYS, 0, 0xFF);
+                RawGL.glStencilOpSeparate(RawGL.GL_FRONT_AND_BACK, RawGL.GL_KEEP, RawGL.GL_KEEP, RawGL.GL_KEEP);
+            }
 
             RawGL.glColorMask(colorMask[0] != 0, colorMask[1] != 0, colorMask[2] != 0, colorMask[3] != 0);
             RawGL.glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
 
             setEnabled(RawGL.GL_POLYGON_OFFSET_FILL, polygonOffsetFill);
-            RawGL.glPolygonOffset(polygonOffset[0], polygonOffset[1]);
-            int polyMode = polygonMode[0];
-            if (polyMode >= 0x1B00 && polyMode <= 0x1B02) {
-                RawGL.glPolygonMode(RawGL.GL_FRONT_AND_BACK, polyMode);
+            if (savePolygonOffset) {
+                RawGL.glPolygonOffset(polygonOffset[0], polygonOffset[1]);
+            }
+            if (capturedFullMode) {
+                int polyMode = polygonMode[0];
+                if (polyMode >= 0x1B00 && polyMode <= 0x1B02) {
+                    RawGL.glPolygonMode(RawGL.GL_FRONT_AND_BACK, polyMode);
+                }
             }
 
             setEnabled(RawGL.GL_COLOR_LOGIC_OP, colorLogicOp);
-            RawGL.glLogicOp(logicOpMode);
+            if (saveLogicOp) {
+                RawGL.glLogicOp(logicOpMode);
+            }
 
             setEnabled(RawGL.GL_DITHER, dither);
             setEnabled(RawGL.GL_MULTISAMPLE, multisample);
-            setEnabled(RawGL.GL_SAMPLE_ALPHA_TO_COVERAGE, sampleAlphaToCoverage);
             if (RawGL.hasFramebufferSrgb()) {
                 setEnabled(RawGL.GL_FRAMEBUFFER_SRGB, framebufferSrgb);
             }
             if (RawGL.hasOpenGL31()) {
                 setEnabled(RawGL.GL_PRIMITIVE_RESTART, primitiveRestart);
             }
-            if (RawGL.hasOpenGL32()) {
-                setEnabled(RawGL.GL_PROGRAM_POINT_SIZE, programPointSize);
-            }
-            if (RawGL.hasOpenGL30()) {
-                setEnabled(RawGL.GL_RASTERIZER_DISCARD, rasterizerDiscard);
+            if (capturedFullMode) {
+                setEnabled(RawGL.GL_SAMPLE_ALPHA_TO_COVERAGE, sampleAlphaToCoverage);
+                if (RawGL.hasOpenGL32()) {
+                    setEnabled(RawGL.GL_PROGRAM_POINT_SIZE, programPointSize);
+                }
+                if (RawGL.hasOpenGL30()) {
+                    setEnabled(RawGL.GL_RASTERIZER_DISCARD, rasterizerDiscard);
+                }
             }
 
             if (!capturedCoreProfile) {
@@ -760,8 +997,10 @@ public final class SkijaHost {
             RawGL.glPixelStorei(RawGL.GL_UNPACK_SKIP_PIXELS, unpackSkipPixels);
             RawGL.glPixelStorei(RawGL.GL_UNPACK_SKIP_ROWS, unpackSkipRows);
             RawGL.glPixelStorei(RawGL.GL_UNPACK_ALIGNMENT, unpackAlignment);
-            RawGL.glPixelStorei(RawGL.GL_PACK_ROW_LENGTH, packRowLength);
-            RawGL.glPixelStorei(RawGL.GL_PACK_ALIGNMENT, packAlignment);
+            if (capturedFullMode) {
+                RawGL.glPixelStorei(RawGL.GL_PACK_ROW_LENGTH, packRowLength);
+                RawGL.glPixelStorei(RawGL.GL_PACK_ALIGNMENT, packAlignment);
+            }
         }
 
         private void restoreDrawBuffers() {
@@ -831,7 +1070,8 @@ public final class SkijaHost {
         }
         savedFbo = RawGL.glGetInteger(RawGL.GL_DRAW_FRAMEBUFFER_BINDING);
         RawGL.glGetIntegerv(RawGL.GL_VIEWPORT, SAVED_VIEWPORT);
-        SNAPSHOT.capture(coreProfile, savedFbo);
+        // 3D 世界阶段可能处于 Iris 光影 MRT 帧缓冲，使用完整快照保护全部 MRT 与 UBO 槽
+        SNAPSHOT.capture(coreProfile, savedFbo, true);
         try {
             context.resetAll();
             resetPixelUnpackLayout();
@@ -876,7 +1116,7 @@ public final class SkijaHost {
     }
 
     public static Image snapshotContent(io.github.humbleui.types.IRect bounds) {
-        if (!inFrame || DEBUG_DRAW_DIRECT || disabled || context == null
+        if (!inFrame || frameUsedDirect || disabled || context == null
                 || offscreen == null || canvas == null || bounds == null) {
             return null;
         }
@@ -903,6 +1143,7 @@ public final class SkijaHost {
         SkijaText.dispose();
         SkijaImages.clear();
         closeDirect();
+        closeComposite();
         closeOffscreen();
         if (context != null) {
             context.close();
@@ -911,6 +1152,7 @@ public final class SkijaHost {
     }
 
     private static void closeOffscreen() {
+        closeComposite();
         if (offscreen != null) {
             offscreen.close();
             offscreen = null;
@@ -921,10 +1163,8 @@ public final class SkijaHost {
     }
 
     private static void closeDirect() {
-        if (directSurface != null) {
-            directSurface.close();
-            directSurface = null;
-        }
+        // directSurface 复用了 ensureMainSurface 缓存的 compositeSurface，由 closeComposite() 统一释放，绝不重复 close
+        directSurface = null;
         if (directTarget != null) {
             directTarget.close();
             directTarget = null;
@@ -965,6 +1205,7 @@ public final class SkijaHost {
     }
 
     private static void fail(String message, Throwable t) {
+        closeComposite();
         disabled = true;
         resumeAtNanos = System.nanoTime() + RESUME_INTERVAL_NANOS;
         suspendReason = message;

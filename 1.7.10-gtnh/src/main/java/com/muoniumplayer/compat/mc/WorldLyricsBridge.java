@@ -50,9 +50,14 @@ public final class WorldLyricsBridge {
 
     static volatile WorldLyricsSettings currentSettings;
 
-    // HUD 阶段延迟绘制捕获的本帧世界视角
+    // HUD 阶段延迟绘制捕获的本帧世界视角 + 复用矩阵/状态暂存避免每帧分配
     private static final float[] hudProjection = new float[16];
     private static final float[] hudBasePose = new float[16];
+    private static final float[] projScratch = new float[16];
+    private static final float[] viewScratch = new float[16];
+    private static final int[] colorMaskScratch = new int[4];
+    private static boolean samplerCapChecked;
+    private static boolean samplerCapAvailable;
     private static CameraAccess hudCamera;
     private static boolean hudValid;
 
@@ -119,8 +124,8 @@ public final class WorldLyricsBridge {
                 }
             }
 
-            float[] proj = new float[16];
-            float[] view = new float[16];
+            float[] proj = projScratch;
+            float[] view = viewScratch;
             buildMatrices(mc, cam, proj, view);
 
             if (ShaderPackProbe.isActive() && HudConfig.worldLyricsHudDraw) {
@@ -206,6 +211,9 @@ public final class WorldLyricsBridge {
             return true;
         }
 
+        boolean profile = com.muoniumplayer.render.skija.SkijaHost.isProfiling();
+        long tStart = profile ? System.nanoTime() : 0L;
+
         // 保存受影响的 GL 3.2 状态，防止污染 Angelica / 原版管线
         int prevProg = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
@@ -213,7 +221,11 @@ public final class WorldLyricsBridge {
         int prevActiveTex = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
         int prevTex0 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-        boolean hasSamplers = GL.getCapabilities().OpenGL33 || GL.getCapabilities().GL_ARB_sampler_objects;
+        if (!samplerCapChecked) {
+            samplerCapChecked = true;
+            samplerCapAvailable = GL.getCapabilities().OpenGL33 || GL.getCapabilities().GL_ARB_sampler_objects;
+        }
+        boolean hasSamplers = samplerCapAvailable;
         int prevSampler0 = hasSamplers ? GL11.glGetInteger(GL33.GL_SAMPLER_BINDING) : 0;
 
         boolean prevBlend = GL11.glIsEnabled(GL11.GL_BLEND);
@@ -225,7 +237,7 @@ public final class WorldLyricsBridge {
         boolean prevDepthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
         boolean prevCull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
         boolean prevScissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
-        int[] cm = new int[4];
+        int[] cm = colorMaskScratch;
         GL11.glGetIntegerv(GL11.GL_COLOR_WRITEMASK, cm);
         boolean maskR = cm[0] != 0;
         boolean maskG = cm[1] != 0;
@@ -266,6 +278,9 @@ public final class WorldLyricsBridge {
             if (prevCull) GL11.glEnable(GL11.GL_CULL_FACE); else GL11.glDisable(GL11.GL_CULL_FACE);
             if (prevScissor) GL11.glEnable(GL11.GL_SCISSOR_TEST); else GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GL11.glColorMask(maskR, maskG, maskB, maskA);
+            if (profile) {
+                com.muoniumplayer.render.skija.SkijaHost.recordWorldLyricsNanos(System.nanoTime() - tStart);
+            }
         }
     }
 }
