@@ -593,7 +593,12 @@ public final class AngelicaBackendBridge {
             scratchBottomUp.limit(byteSize);
             mhReadPixelsByte.invokeExact(0, 0, dstW, dstH, GL_RGBA, GL_UNSIGNED_BYTE, scratchBottomUp);
 
-            flipRowsForceOpaque(scratchBottomUp, outTopDownOpaque, dstW, dstH);
+            outTopDownOpaque.clear();
+            flipRowsForceOpaqueAddr(
+                    org.lwjgl.system.MemoryUtil.memAddress(scratchBottomUp),
+                    org.lwjgl.system.MemoryUtil.memAddress(outTopDownOpaque),
+                    dstW, dstH);
+            outTopDownOpaque.limit(byteSize);
             return true;
         } catch (Throwable t) {
             System.err.println("[MuoniumPlayer/SDLGPU] 液态玻璃背景采集失败: " + t);

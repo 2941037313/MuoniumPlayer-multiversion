@@ -474,6 +474,10 @@ public final class SkijaHost {
         if (intervalNs <= 0L) {
             return false;
         }
+        // 开启真液态玻璃「实时背景采集」时必须逐帧重绘 HUD，避免复用旧 HUD 纹理导致玻璃内画面落后于视角转动
+        if (GlassBackdrop.wanted() && GlassBackdrop.realtime()) {
+            return false;
+        }
         Minecraft client = Minecraft.getMinecraft();
         if (client == null || client.currentScreen != null) {
             sdlCachedHudValid = false;
@@ -562,7 +566,7 @@ public final class SkijaHost {
         Minecraft clientForBackdrop = Minecraft.getMinecraft();
         net.minecraft.client.gui.GuiScreen openScreen = clientForBackdrop == null ? null : clientForBackdrop.currentScreen;
         float frameTime = partialTickOf(clientForBackdrop);
-        if (frameTime != lastImmediateBackdropFrameTime || openScreen != lastSdlBackdropScreen) {
+        if (openScreen == null || frameTime != lastImmediateBackdropFrameTime || openScreen != lastSdlBackdropScreen) {
             SdlGlassBackdrop.captureNow(pixelWidth, pixelHeight, openScreen != null, sdlSkiaContext, sdlHiddenGl);
             lastImmediateBackdropFrameTime = frameTime;
             lastSdlBackdropScreen = openScreen;

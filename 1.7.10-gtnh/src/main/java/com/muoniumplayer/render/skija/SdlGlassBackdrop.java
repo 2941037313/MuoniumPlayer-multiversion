@@ -44,6 +44,8 @@ public final class SdlGlassBackdrop {
 
     private static final String TAG = "[MuoniumPlayer/SdlGlassBackdrop] ";
     private static final int DEFAULT_HZ = parseHz();
+    /** 仅在显式开启 -Dmuonium.glass.sdlAsync=true 时，实时模式下才改用 1 帧异步环（换更高 FPS）。 */
+    private static final boolean FORCE_ASYNC_IN_REALTIME = Boolean.getBoolean("muonium.glass.sdlAsync");
     private static final long STALE_BORROW_CAPTURES = 8L;
     private static final float BLOOM_SIGMA_FACTOR = 1.6f;
     private static final float BLOOM_SIGMA_FLOOR = 6f;
@@ -191,9 +193,12 @@ public final class SdlGlassBackdrop {
         captureInto(srcWidth, srcHeight, true, true, skiaContext, hiddenGl);
     }
 
-    /** 每帧开头非阻塞收割任意已完成的异步 Vulkan 下载（即使游戏暂停也不漏帧，耗时 ~1us）。 */
+    /** 每帧开头非阻塞收割任意已完成的异步 Vulkan 下载（仅非实时节能模式生效，耗时 ~1us）。 */
     static void pollPendingAsync(DirectContext skiaContext, AngelicaBackendBridge.HiddenSdlGlContext hiddenGl) {
         if (broken || SkijaHost.isDisabled() || !baseTarget.asyncRing.hasPending()) {
+            return;
+        }
+        if (GlassBackdrop.realtime() && !FORCE_ASYNC_IN_REALTIME) {
             return;
         }
         if (boundContext != skiaContext) {
@@ -252,24 +257,37 @@ public final class SdlGlassBackdrop {
         ensureScratch(byteSize);
 
         Target dst = topmost ? topmostTarget : baseTarget;
-        if (!topmost) {
-            harvestAsyncIfReady(dst);
+        boolean realtime = GlassBackdrop.realtime();
+        boolean useAsync = !topmost && totalCaptures > 0
+                && (!realtime || FORCE_ASYNC_IN_REALTIME)
+                && AngelicaBackendBridge.supportsAsyncBackdropDownload();
+
+        if (!topmost && dst.asyncRing.hasPending()) {
+            if (useAsync) {
+                harvestAsyncIfReady(dst);
+            } else {
+                // 运行中切换回 0 帧同步模式时，立即释放旧异步槽，避免历史帧污染同步画面
+                AngelicaBackendBridge.deleteAsyncBackdropRing(dst.asyncRing);
+            }
         }
 
         long now = System.nanoTime();
-        int effectiveHz = screenVisible ? DEFAULT_HZ : Math.min(DEFAULT_HZ, 20);
-        long intervalNs = 1_000_000_000L / Math.max(1, effectiveHz);
         boolean sceneChanged = !topmost && totalCaptures > 0 && screenVisible != lastCaptureIncludedScreen;
-        if (!topmost && totalCaptures > 0 && (now - lastCaptureStartNs) < intervalNs && !sceneChanged) {
-            return;
+        if (!topmost && totalCaptures > 0 && !realtime && !sceneChanged) {
+            int effectiveHz = screenVisible ? DEFAULT_HZ : Math.min(DEFAULT_HZ, 30);
+            long intervalNs = 1_000_000_000L / Math.max(1, effectiveHz);
+            if ((now - lastCaptureStartNs) < intervalNs) {
+                return;
+            }
         }
         if (!topmost) {
             lastCaptureStartNs = now;
         }
 
-        // 优先走零停顿异步下载环（无 flushAndSubmitMidFrame / 无 GPU fence 阻塞）：
-        // 仅在首次无图（totalCaptures==0）或一次性 topmost 抓屏时同步抓 1 帧，避免首帧白等
-        if (!topmost && totalCaptures > 0 && AngelicaBackendBridge.supportsAsyncBackdropDownload()) {
+        // 实时模式（HudConfig.glassRealtimeCapture=true）：同步采集本帧画面（0 帧延迟，玻璃内外完全同步无拖影）；
+        // 非实时节能模式（glassRealtimeCapture=false）：走双槽零停顿异步下载环（~0.065ms/帧，高帧率）。
+        // 切换世界↔界面（sceneChanged）始终同步抓 1 帧，杜绝切屏瞬间残留旧画面。
+        if (useAsync && !sceneChanged) {
             if (AngelicaBackendBridge.enqueueAsyncBackdrop(dst.asyncRing, dst.fboState, srcWidth, srcHeight, dstW, dstH)) {
                 lastCaptureIncludedScreen = screenVisible;
                 return;
@@ -300,8 +318,8 @@ public final class SdlGlassBackdrop {
             System.out.println(TAG + "SDL_GPU/Vulkan 真液态玻璃背景首次采集成功 "
                     + srcWidth + "x" + srcHeight + " -> " + dstW + "x" + dstH
                     + " (down=" + down + ", " + (boundContext != null ? "GPU-Skia" : "CPU-Skia")
-                    + ", asyncRing=" + AngelicaBackendBridge.supportsAsyncBackdropDownload()
-                    + ", hz=" + DEFAULT_HZ + ", " + (lastCaptureDurationNs / 1000L) + "us)");
+                    + ", mode=" + (realtime && !FORCE_ASYNC_IN_REALTIME ? "0-frame-sync" : "async-ring")
+                    + ", " + (lastCaptureDurationNs / 1000L) + "us)");
         }
     }
 
