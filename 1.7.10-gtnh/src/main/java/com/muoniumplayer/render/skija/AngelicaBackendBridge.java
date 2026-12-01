@@ -60,6 +60,27 @@ public final class AngelicaBackendBridge {
     private static final int GL_UNPACK_SKIP_ROWS = 0x0CF3;
     private static final int GL_UNPACK_SKIP_PIXELS = 0x0CF4;
     private static final int GL_UNPACK_ALIGNMENT = 0x0CF5;
+    private static final int GL_PACK_ROW_LENGTH = 0x0D02;
+    private static final int GL_PACK_SKIP_ROWS = 0x0D03;
+    private static final int GL_PACK_SKIP_PIXELS = 0x0D04;
+    private static final int GL_PACK_ALIGNMENT = 0x0D05;
+    private static final int GL_PIXEL_PACK_BUFFER = 0x88EB;
+    private static final int GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
+    private static final int GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6;
+    private static final int GL_READ_FRAMEBUFFER = 0x8CA8;
+    private static final int GL_DRAW_FRAMEBUFFER = 0x8CA9;
+    private static final int GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
+    private static final int GL_COLOR_ATTACHMENT0 = 0x8CE0;
+    private static final int GL_BACK = 0x0405;
+    private static final int GL_READ_BUFFER = 0x0C02;
+    private static final int GL_COLOR_BUFFER_BIT = 0x4000;
+    private static final int GL_SCISSOR_BIT = 0x00080000;
+    private static final int GL_LINEAR = 0x2601;
+    private static final int GL_CLAMP_TO_EDGE = 0x812F;
+    private static final int GL_TEXTURE_MIN_FILTER = 0x2801;
+    private static final int GL_TEXTURE_MAG_FILTER = 0x2800;
+    private static final int GL_TEXTURE_WRAP_S = 0x2802;
+    private static final int GL_TEXTURE_WRAP_T = 0x2803;
 
     private static volatile boolean backendProbed;
     private static volatile boolean sdlGpuActive;
@@ -115,6 +136,16 @@ public final class AngelicaBackendBridge {
     private static MethodHandle mhOrtho;
     private static MethodHandle mhLoadMatrixFloat;
     private static MethodHandle mhReadPixelsByte;
+    // FBO / Blit / Queries / Buffers（供 SDL_GPU 真液态玻璃背景降采样采集）
+    private static MethodHandle mhGetInteger;
+    private static MethodHandle mhGenFramebuffers;
+    private static MethodHandle mhDeleteFramebuffers;
+    private static MethodHandle mhBindFramebuffer;
+    private static MethodHandle mhFramebufferTexture2D;
+    private static MethodHandle mhBlitFramebuffer;
+    private static MethodHandle mhReadBuffer;
+    private static MethodHandle mhDrawBuffer;
+    private static MethodHandle mhBindBuffer;
 
     private static final FloatBuffer MATRIX_SCRATCH =
             ByteBuffer.allocateDirect(16 * Float.BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -279,6 +310,27 @@ public final class AngelicaBackendBridge {
                 mhLoadMatrixFloat = lookup.findStatic(mat, "glLoadMatrix", MethodType.methodType(void.class, FloatBuffer.class));
                 mhReadPixelsByte = findOptional(lookup, fbo, "glReadPixels",
                         MethodType.methodType(void.class, int.class, int.class, int.class, int.class, int.class, int.class, ByteBuffer.class));
+                mhGenFramebuffers = findOptional(lookup, fbo, "glGenFramebuffers", MethodType.methodType(int.class));
+                mhDeleteFramebuffers = findOptional(lookup, fbo, "glDeleteFramebuffers", MethodType.methodType(void.class, int.class));
+                mhBindFramebuffer = findOptional(lookup, fbo, "glBindFramebuffer", MethodType.methodType(void.class, int.class, int.class));
+                mhFramebufferTexture2D = findOptional(lookup, fbo, "glFramebufferTexture2D",
+                        MethodType.methodType(void.class, int.class, int.class, int.class, int.class, int.class));
+                mhBlitFramebuffer = findOptional(lookup, fbo, "glBlitFramebuffer",
+                        MethodType.methodType(void.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class));
+                mhReadBuffer = findOptional(lookup, fbo, "glReadBuffer", MethodType.methodType(void.class, int.class));
+                mhDrawBuffer = findOptional(lookup, fbo, "glDrawBuffer", MethodType.methodType(void.class, int.class));
+                try {
+                    Class<?> queries = Class.forName("com.gtnewhorizons.angelica.glsm.GLSMQueries");
+                    mhGetInteger = findOptional(lookup, queries, "glGetInteger", MethodType.methodType(int.class, int.class));
+                } catch (Throwable ignored) {
+                    mhGetInteger = null;
+                }
+                try {
+                    Class<?> buffers = Class.forName("com.gtnewhorizons.angelica.glsm.GLSMBuffers");
+                    mhBindBuffer = findOptional(lookup, buffers, "glBindBuffer", MethodType.methodType(void.class, int.class, int.class));
+                } catch (Throwable ignored) {
+                    mhBindBuffer = null;
+                }
 
                 glsmAvailable = true;
             } catch (Throwable t) {
@@ -423,6 +475,645 @@ public final class AngelicaBackendBridge {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    public static boolean supportsBackdropBlit() {
+        return ensureGlsm()
+                && mhGetInteger != null
+                && mhGenFramebuffers != null
+                && mhDeleteFramebuffers != null
+                && mhBindFramebuffer != null
+                && mhFramebufferTexture2D != null
+                && mhBlitFramebuffer != null
+                && mhReadPixelsByte != null;
+    }
+
+    private static void resetPackState() {
+        try {
+            mhPixelStorei.invokeExact(GL_PACK_ROW_LENGTH, 0);
+            mhPixelStorei.invokeExact(GL_PACK_SKIP_ROWS, 0);
+            mhPixelStorei.invokeExact(GL_PACK_SKIP_PIXELS, 0);
+            mhPixelStorei.invokeExact(GL_PACK_ALIGNMENT, 4);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 在 {@code SDL_GPU} 模式下将当前绑定绘制帧缓冲（游戏主画面）在 GPU 端双线性缩放 blit 到低分辨率
+     * 离屏 FBO，再读回并垂直翻转为 Skia 顶行优先、Alpha 强制不透明的 RGBA8 像素缓冲。
+     *
+     * @param fboState 长度为 4 的持久状态数组 {@code [fboId, texId, width, height]}
+     */
+    public static boolean captureDownscaledBackdrop(int[] fboState,
+                                                    int srcW, int srcH,
+                                                    int dstW, int dstH,
+                                                    ByteBuffer scratchBottomUp,
+                                                    ByteBuffer outTopDownOpaque) {
+        if (fboState == null || fboState.length < 4
+                || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0
+                || scratchBottomUp == null || outTopDownOpaque == null
+                || !supportsBackdropBlit()) {
+            return false;
+        }
+        int byteSize = dstW * dstH * 4;
+        if (scratchBottomUp.capacity() < byteSize || outTopDownOpaque.capacity() < byteSize) {
+            return false;
+        }
+        int prevDrawFbo = 0;
+        int prevReadFbo = 0;
+        int prevUnit = 0;
+        int prevTex0 = 0;
+        int prevPbo = 0;
+        int srcReadBuf = 0;
+        boolean scissorPushed = false;
+        try {
+            prevDrawFbo = (int) mhGetInteger.invokeExact(GL_DRAW_FRAMEBUFFER_BINDING);
+            prevReadFbo = (int) mhGetInteger.invokeExact(GL_READ_FRAMEBUFFER_BINDING);
+            prevUnit = mhGetActiveTextureUnit != null ? (int) mhGetActiveTextureUnit.invokeExact() : 0;
+            prevTex0 = mhGetBoundTexture != null ? (int) mhGetBoundTexture.invokeExact(0) : 0;
+            prevPbo = (int) mhGetInteger.invokeExact(GL_PIXEL_PACK_BUFFER_BINDING);
+
+            if (prevUnit != 0) {
+                mhActiveTexture.invokeExact(GL_TEXTURE0);
+            }
+            // 按目标尺寸懒建/重建低分辨率 Vulkan 采集 FBO 与颜色纹理
+            if (fboState[0] == 0 || fboState[1] == 0 || fboState[2] != dstW || fboState[3] != dstH) {
+                deleteBackdropFbo(fboState);
+                int tex = (int) mhGenTextures.invokeExact();
+                int fbo = (int) mhGenFramebuffers.invokeExact();
+                if (tex <= 0 || fbo <= 0) {
+                    if (fbo > 0) mhDeleteFramebuffers.invokeExact(fbo);
+                    if (tex > 0) mhDeleteTextures.invokeExact(tex);
+                    return false;
+                }
+                mhBindTexture.invokeExact(GL_TEXTURE_2D, tex);
+                mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                resetUnpackState();
+                mhTexImage2DByte.invokeExact(GL_TEXTURE_2D, 0, GL_RGBA8, dstW, dstH, 0,
+                        GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
+                mhBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, fbo);
+                mhFramebufferTexture2D.invokeExact(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+                fboState[0] = fbo;
+                fboState[1] = tex;
+                fboState[2] = dstW;
+                fboState[3] = dstH;
+            }
+
+            int srcFbo = prevDrawFbo;
+            int dstFbo = fboState[0];
+
+            mhPushAttrib.invokeExact(GL_SCISSOR_BIT);
+            scissorPushed = true;
+            mhDisableScissorTest.invokeExact();
+
+            mhBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, srcFbo);
+            srcReadBuf = (int) mhGetInteger.invokeExact(GL_READ_BUFFER);
+            if (mhReadBuffer != null) {
+                mhReadBuffer.invokeExact(srcFbo == 0 ? GL_BACK : GL_COLOR_ATTACHMENT0);
+            }
+            mhBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, dstFbo);
+            if (mhDrawBuffer != null) {
+                mhDrawBuffer.invokeExact(GL_COLOR_ATTACHMENT0);
+            }
+            mhBlitFramebuffer.invokeExact(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+            // 从低分辨率目标 FBO 读回 RGBA8（体积仅为 1080p 的 1/4~1/16）
+            mhBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, dstFbo);
+            if (mhReadBuffer != null) {
+                mhReadBuffer.invokeExact(GL_COLOR_ATTACHMENT0);
+            }
+            if (prevPbo != 0 && mhBindBuffer != null) {
+                mhBindBuffer.invokeExact(GL_PIXEL_PACK_BUFFER, 0);
+            }
+            resetPackState();
+            scratchBottomUp.clear();
+            scratchBottomUp.limit(byteSize);
+            mhReadPixelsByte.invokeExact(0, 0, dstW, dstH, GL_RGBA, GL_UNSIGNED_BYTE, scratchBottomUp);
+
+            flipRowsForceOpaque(scratchBottomUp, outTopDownOpaque, dstW, dstH);
+            return true;
+        } catch (Throwable t) {
+            System.err.println("[MuoniumPlayer/SDLGPU] 液态玻璃背景采集失败: " + t);
+            return false;
+        } finally {
+            try {
+                if (prevPbo != 0 && mhBindBuffer != null) {
+                    mhBindBuffer.invokeExact(GL_PIXEL_PACK_BUFFER, prevPbo);
+                }
+                if (srcReadBuf != 0 && mhReadBuffer != null) {
+                    mhBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, prevDrawFbo);
+                    mhReadBuffer.invokeExact(srcReadBuf);
+                }
+                mhBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, prevReadFbo);
+                mhBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+                if (scissorPushed) {
+                    mhPopAttrib.invokeExact();
+                }
+                mhBindTexture.invokeExact(GL_TEXTURE_2D, prevTex0);
+                if (prevUnit != 0) {
+                    mhActiveTexture.invokeExact(GL_TEXTURE0 + prevUnit);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void deleteBackdropFbo(int[] fboState) {
+        if (fboState == null || fboState.length < 4) {
+            return;
+        }
+        if (fboState[0] > 0 && ensureGlsm() && mhDeleteFramebuffers != null) {
+            try {
+                mhDeleteFramebuffers.invokeExact(fboState[0]);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (fboState[1] > 0 && ensureGlsm() && mhDeleteTextures != null) {
+            try {
+                mhDeleteTextures.invokeExact(fboState[1]);
+            } catch (Throwable ignored) {
+            }
+        }
+        fboState[0] = 0;
+        fboState[1] = 0;
+        fboState[2] = 0;
+        fboState[3] = 0;
+    }
+
+    /** 将 OpenGL 底行优先 RGBA8 缓冲垂直翻转为 Skia 顶行优先，并把 Alpha 强制置为 255（不透明）。 */
+    static void flipRowsForceOpaque(ByteBuffer srcBottomUp, ByteBuffer dstTopDown, int width, int height) {
+        srcBottomUp.clear();
+        dstTopDown.clear();
+        java.nio.IntBuffer src = srcBottomUp.order(ByteOrder.nativeOrder()).asIntBuffer();
+        java.nio.IntBuffer dst = dstTopDown.order(ByteOrder.nativeOrder()).asIntBuffer();
+        int alphaMask = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN ? 0xFF000000 : 0x000000FF;
+        for (int y = 0; y < height; y++) {
+            int srcOff = (height - 1 - y) * width;
+            int dstOff = y * width;
+            for (int x = 0; x < width; x++) {
+                dst.put(dstOff + x, src.get(srcOff + x) | alphaMask);
+            }
+        }
+        dstTopDown.limit(width * height * 4);
+    }
+
+    /** 直接按原生指针做垂直翻转 + 强制不透明（供异步 SDL_GPU TransferBuffer 零包装零拷贝读取）。 */
+    static void flipRowsForceOpaqueAddr(long srcBottomUpAddr, long dstTopDownAddr, int width, int height) {
+        int alphaMask = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN ? 0xFF000000 : 0x000000FF;
+        long rowBytes = (long) width * 4L;
+        for (int y = 0; y < height; y++) {
+            long srcRow = srcBottomUpAddr + (long) (height - 1 - y) * rowBytes;
+            long dstRow = dstTopDownAddr + (long) y * rowBytes;
+            for (int x = 0; x < width; x++) {
+                long off = (long) x * 4L;
+                int px = org.lwjgl.system.MemoryUtil.memGetInt(srcRow + off);
+                org.lwjgl.system.MemoryUtil.memPutInt(dstRow + off, px | alphaMask);
+            }
+        }
+    }
+
+    // ==================== 零停顿异步 SDL_GPU 背景下载环（无 flushAndSubmitMidFrame / 无 GPU fence 等待） ====================
+
+    private static final int GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+
+    private static volatile boolean asyncDlProbed;
+    private static volatile boolean asyncDlAvailable;
+    private static Object asyncBackendObj;
+    private static Object asyncFrameManager;
+    private static Object asyncResourceManager;
+    private static long asyncSdlDevice;
+    private static int asyncTransferUsageDownload;
+    private static int asyncFormatBgraUnorm;
+    private static int asyncFormatBgraSrgb;
+
+    private static MethodHandle mhEndRenderPass;
+    private static MethodHandle mhEnsureCopyPass;
+    private static MethodHandle mhEndCopyPass;
+    private static MethodHandle mhGetTextureHandle;
+    private static MethodHandle mhGetTextureMeta;
+    private static MethodHandle mhMetaSdlFormat;
+    private static MethodHandle mhFenceSync;
+    private static MethodHandle mhIsFenceSignaled;
+    private static MethodHandle mhDeleteSync;
+
+    private static MethodHandle mhSdlCreateTransferBuf;
+    private static MethodHandle mhSdlReleaseTransferBuf;
+    private static MethodHandle mhSdlMapTransferBuf;
+    private static MethodHandle mhSdlUnmapTransferBuf;
+    private static MethodHandle mhSdlDownloadFromTex;
+
+    private static MethodHandle mhTbUsage;
+    private static MethodHandle mhTbSize;
+    private static MethodHandle mhRegTex;
+    private static MethodHandle mhRegMip;
+    private static MethodHandle mhRegLayer;
+    private static MethodHandle mhRegX;
+    private static MethodHandle mhRegY;
+    private static MethodHandle mhRegZ;
+    private static MethodHandle mhRegW;
+    private static MethodHandle mhRegH;
+    private static MethodHandle mhRegD;
+    private static MethodHandle mhTiBuf;
+    private static MethodHandle mhTiOffset;
+    private static MethodHandle mhTiPixelsPerRow;
+    private static MethodHandle mhTiRowsPerLayer;
+
+    private static long asyncTbCreateStruct;
+    private static long asyncTexRegionStruct;
+    private static long asyncTexTransferStruct;
+
+    public static final class AsyncBackdropRing {
+        static final int SLOTS = 2;
+        final long[] transferBufs = new long[SLOTS];
+        final int[] capacities = new int[SLOTS];
+        final long[] syncIds = new long[SLOTS];
+        final int[] widths = new int[SLOTS];
+        final int[] heights = new int[SLOTS];
+        final boolean[] bgras = new boolean[SLOTS];
+        int writeCursor;
+        int readCursor;
+
+        public boolean hasPending() {
+            for (int i = 0; i < SLOTS; i++) {
+                if (syncIds[i] != 0L) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public static boolean supportsAsyncBackdropDownload() {
+        if (asyncDlProbed) {
+            return asyncDlAvailable;
+        }
+        synchronized (AngelicaBackendBridge.class) {
+            if (asyncDlProbed) {
+                return asyncDlAvailable;
+            }
+            boolean ok = false;
+            try {
+                if (!isSdlGpu() || !supportsBackdropBlit()) {
+                    asyncDlProbed = true;
+                    asyncDlAvailable = false;
+                    return false;
+                }
+                Class<?> bm = Class.forName("com.gtnewhorizons.angelica.glsm.backend.BackendManager");
+                Object rb = bm.getField("RENDER_BACKEND").get(null);
+                if (rb == null) {
+                    return false;
+                }
+                Class<?> rbCls = rb.getClass();
+                Field fDevice = rbCls.getDeclaredField("device");
+                Field fFrame = rbCls.getDeclaredField("frameManager");
+                Field fRes = rbCls.getDeclaredField("resourceManager");
+                fDevice.setAccessible(true);
+                fFrame.setAccessible(true);
+                fRes.setAccessible(true);
+                Object devObj = fDevice.get(rb);
+                Object fmObj = fFrame.get(rb);
+                Object rmObj = fRes.get(rb);
+                if (devObj == null || fmObj == null || rmObj == null) {
+                    return false;
+                }
+                long sdlDev = (long) devObj.getClass().getMethod("getDevice").invoke(devObj);
+                if (sdlDev == 0L) {
+                    return false;
+                }
+
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                Class<?> fmCls = fmObj.getClass();
+                Class<?> rmCls = rmObj.getClass();
+                Class<?> metaCls = Class.forName("com.gtnewhorizons.angelica.sdlgpu.resource.ResourceManager$TextureMeta");
+                Class<?> sdlGpu = Class.forName("org.lwjgl.sdl.SDLGPU");
+                Class<?> tbInfoCls = Class.forName("org.lwjgl.sdl.SDL_GPUTransferBufferCreateInfo");
+                Class<?> regCls = Class.forName("org.lwjgl.sdl.SDL_GPUTextureRegion");
+                Class<?> tiCls = Class.forName("org.lwjgl.sdl.SDL_GPUTextureTransferInfo");
+
+                mhEndRenderPass = lookup.findVirtual(fmCls, "endRenderPassIfActive", MethodType.methodType(void.class));
+                mhEnsureCopyPass = lookup.findVirtual(fmCls, "ensureCopyPass", MethodType.methodType(long.class));
+                mhEndCopyPass = lookup.findVirtual(fmCls, "endCopyPassIfActive", MethodType.methodType(void.class));
+                mhGetTextureHandle = lookup.findVirtual(rmCls, "getTextureHandle", MethodType.methodType(long.class, int.class));
+                mhGetTextureMeta = lookup.findVirtual(rmCls, "getTextureMeta", MethodType.methodType(metaCls, int.class));
+                mhMetaSdlFormat = lookup.findVirtual(metaCls, "sdlFormat", MethodType.methodType(int.class));
+                mhFenceSync = lookup.findVirtual(rbCls, "fenceSync", MethodType.methodType(long.class, int.class, int.class));
+                mhIsFenceSignaled = lookup.findVirtual(rbCls, "isFenceSignaled", MethodType.methodType(boolean.class, long.class));
+                mhDeleteSync = lookup.findVirtual(rbCls, "deleteSync", MethodType.methodType(void.class, long.class));
+
+                asyncTransferUsageDownload = sdlGpu.getField("SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD").getInt(null);
+                asyncFormatBgraUnorm = sdlGpu.getField("SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM").getInt(null);
+                asyncFormatBgraSrgb = sdlGpu.getField("SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB").getInt(null);
+
+                mhSdlCreateTransferBuf = lookup.findStatic(sdlGpu, "nSDL_CreateGPUTransferBuffer",
+                        MethodType.methodType(long.class, long.class, long.class));
+                mhSdlReleaseTransferBuf = lookup.findStatic(sdlGpu, "SDL_ReleaseGPUTransferBuffer",
+                        MethodType.methodType(void.class, long.class, long.class));
+                mhSdlMapTransferBuf = lookup.findStatic(sdlGpu, "nSDL_MapGPUTransferBuffer",
+                        MethodType.methodType(long.class, long.class, long.class, boolean.class));
+                mhSdlUnmapTransferBuf = lookup.findStatic(sdlGpu, "SDL_UnmapGPUTransferBuffer",
+                        MethodType.methodType(void.class, long.class, long.class));
+                mhSdlDownloadFromTex = lookup.findStatic(sdlGpu, "nSDL_DownloadFromGPUTexture",
+                        MethodType.methodType(void.class, long.class, long.class, long.class));
+
+                int tbSizeof = tbInfoCls.getField("SIZEOF").getInt(null);
+                int regSizeof = regCls.getField("SIZEOF").getInt(null);
+                int tiSizeof = tiCls.getField("SIZEOF").getInt(null);
+
+                mhTbUsage = lookup.findStatic(tbInfoCls, "nusage", MethodType.methodType(void.class, long.class, int.class));
+                mhTbSize = lookup.findStatic(tbInfoCls, "nsize", MethodType.methodType(void.class, long.class, int.class));
+                mhRegTex = lookup.findStatic(regCls, "ntexture", MethodType.methodType(void.class, long.class, long.class));
+                mhRegMip = lookup.findStatic(regCls, "nmip_level", MethodType.methodType(void.class, long.class, int.class));
+                mhRegLayer = lookup.findStatic(regCls, "nlayer", MethodType.methodType(void.class, long.class, int.class));
+                mhRegX = lookup.findStatic(regCls, "nx", MethodType.methodType(void.class, long.class, int.class));
+                mhRegY = lookup.findStatic(regCls, "ny", MethodType.methodType(void.class, long.class, int.class));
+                mhRegZ = lookup.findStatic(regCls, "nz", MethodType.methodType(void.class, long.class, int.class));
+                mhRegW = lookup.findStatic(regCls, "nw", MethodType.methodType(void.class, long.class, int.class));
+                mhRegH = lookup.findStatic(regCls, "nh", MethodType.methodType(void.class, long.class, int.class));
+                mhRegD = lookup.findStatic(regCls, "nd", MethodType.methodType(void.class, long.class, int.class));
+                mhTiBuf = lookup.findStatic(tiCls, "ntransfer_buffer", MethodType.methodType(void.class, long.class, long.class));
+                mhTiOffset = lookup.findStatic(tiCls, "noffset", MethodType.methodType(void.class, long.class, int.class));
+                mhTiPixelsPerRow = lookup.findStatic(tiCls, "npixels_per_row", MethodType.methodType(void.class, long.class, int.class));
+                mhTiRowsPerLayer = lookup.findStatic(tiCls, "nrows_per_layer", MethodType.methodType(void.class, long.class, int.class));
+
+                asyncTbCreateStruct = org.lwjgl.system.MemoryUtil.nmemCalloc(1L, tbSizeof);
+                asyncTexRegionStruct = org.lwjgl.system.MemoryUtil.nmemCalloc(1L, regSizeof);
+                asyncTexTransferStruct = org.lwjgl.system.MemoryUtil.nmemCalloc(1L, tiSizeof);
+
+                asyncBackendObj = rb;
+                asyncFrameManager = fmObj;
+                asyncResourceManager = rmObj;
+                asyncSdlDevice = sdlDev;
+                ok = true;
+            } catch (Throwable t) {
+                System.out.println("[MuoniumPlayer/SDLGPU] 异步背景下载环不可用，回退同步采集: " + t);
+                ok = false;
+            }
+            asyncDlProbed = true;
+            asyncDlAvailable = ok;
+            return ok;
+        }
+    }
+
+    /**
+     * 非阻塞收割已完成的 Vulkan 背景下载槽位（绝不触发 GPU fence 等待）。
+     *
+     * @param outDimsAndBgra 长度为 3 的输出数组 {@code [width, height, isBgra(0/1)]}
+     * @return 若有槽位完成并成功填充 {@code outTopDownOpaque} 则返回 {@code true}
+     */
+    public static boolean pollAsyncBackdrop(AsyncBackdropRing ring, ByteBuffer outTopDownOpaque, int[] outDimsAndBgra) {
+        if (ring == null || outTopDownOpaque == null || outDimsAndBgra == null || outDimsAndBgra.length < 3
+                || !supportsAsyncBackdropDownload()) {
+            return false;
+        }
+        try {
+            // 若两个槽位均已完成，跳过旧槽位直接收割最新完成的那一帧
+            int harvestedSlot = -1;
+            for (int step = 0; step < AsyncBackdropRing.SLOTS; step++) {
+                int idx = (ring.readCursor + step) & 1;
+                long sync = ring.syncIds[idx];
+                if (sync == 0L) {
+                    continue;
+                }
+                boolean signaled = (boolean) mhIsFenceSignaled.invoke(asyncBackendObj, sync);
+                if (!signaled) {
+                    break;
+                }
+                if (harvestedSlot >= 0) {
+                    // 丢弃前一个较旧的已完成槽位，仅拷贝最新的
+                    mhDeleteSync.invoke(asyncBackendObj, ring.syncIds[harvestedSlot]);
+                    ring.syncIds[harvestedSlot] = 0L;
+                }
+                harvestedSlot = idx;
+            }
+            if (harvestedSlot < 0) {
+                return false;
+            }
+            long sync = ring.syncIds[harvestedSlot];
+            ring.syncIds[harvestedSlot] = 0L;
+            ring.readCursor = (harvestedSlot + 1) & 1;
+            mhDeleteSync.invoke(asyncBackendObj, sync);
+
+            int w = ring.widths[harvestedSlot];
+            int h = ring.heights[harvestedSlot];
+            int byteSize = w * h * 4;
+            long tb = ring.transferBufs[harvestedSlot];
+            if (tb == 0L || w <= 0 || h <= 0 || outTopDownOpaque.capacity() < byteSize) {
+                return false;
+            }
+            long mappedAddr = (long) mhSdlMapTransferBuf.invokeExact(asyncSdlDevice, tb, false);
+            if (mappedAddr == 0L) {
+                return false;
+            }
+            try {
+                outTopDownOpaque.clear();
+                flipRowsForceOpaqueAddr(mappedAddr, org.lwjgl.system.MemoryUtil.memAddress(outTopDownOpaque), w, h);
+                outTopDownOpaque.limit(byteSize);
+            } finally {
+                mhSdlUnmapTransferBuf.invokeExact(asyncSdlDevice, tb);
+            }
+            outDimsAndBgra[0] = w;
+            outDimsAndBgra[1] = h;
+            outDimsAndBgra[2] = ring.bgras[harvestedSlot] ? 1 : 0;
+            return true;
+        } catch (Throwable t) {
+            System.err.println("[MuoniumPlayer/SDLGPU] 异步背景收割失败: " + t);
+            return false;
+        }
+    }
+
+    /**
+     * 向当前 Vulkan 帧命令缓冲压入一次「GPU 降采样 blit + 异步下载到 TransferBuffer + 无 flush fence」，
+     * 绝不调用 {@code flushAndSubmitMidFrame}，随 Angelica 帧末自然提交执行（零管线停顿）。
+     */
+    public static boolean enqueueAsyncBackdrop(AsyncBackdropRing ring, int[] fboState,
+                                               int srcW, int srcH, int dstW, int dstH) {
+        if (ring == null || fboState == null || fboState.length < 4
+                || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0
+                || !supportsAsyncBackdropDownload()) {
+            return false;
+        }
+        int slot = ring.writeCursor;
+        try {
+            if (ring.syncIds[slot] != 0L) {
+                boolean ready = (boolean) mhIsFenceSignaled.invoke(asyncBackendObj, ring.syncIds[slot]);
+                if (!ready) {
+                    // 两个槽位仍在 GPU 执行中：本帧跳过压入，绝不阻塞等待
+                    return false;
+                }
+                mhDeleteSync.invoke(asyncBackendObj, ring.syncIds[slot]);
+                ring.syncIds[slot] = 0L;
+            }
+
+            int byteSize = dstW * dstH * 4;
+            if (ring.transferBufs[slot] == 0L || ring.capacities[slot] < byteSize) {
+                if (ring.transferBufs[slot] != 0L) {
+                    mhSdlReleaseTransferBuf.invokeExact(asyncSdlDevice, ring.transferBufs[slot]);
+                    ring.transferBufs[slot] = 0L;
+                    ring.capacities[slot] = 0;
+                }
+                mhTbUsage.invokeExact(asyncTbCreateStruct, asyncTransferUsageDownload);
+                mhTbSize.invokeExact(asyncTbCreateStruct, byteSize);
+                long tb = (long) mhSdlCreateTransferBuf.invokeExact(asyncSdlDevice, asyncTbCreateStruct);
+                if (tb == 0L) {
+                    return false;
+                }
+                ring.transferBufs[slot] = tb;
+                ring.capacities[slot] = byteSize;
+            }
+
+            int prevDrawFbo = 0;
+            int prevReadFbo = 0;
+            int prevUnit = 0;
+            int prevTex0 = 0;
+            int srcReadBuf = 0;
+            boolean scissorPushed = false;
+            try {
+                prevDrawFbo = (int) mhGetInteger.invokeExact(GL_DRAW_FRAMEBUFFER_BINDING);
+                prevReadFbo = (int) mhGetInteger.invokeExact(GL_READ_FRAMEBUFFER_BINDING);
+                prevUnit = mhGetActiveTextureUnit != null ? (int) mhGetActiveTextureUnit.invokeExact() : 0;
+                prevTex0 = mhGetBoundTexture != null ? (int) mhGetBoundTexture.invokeExact(0) : 0;
+
+                if (prevUnit != 0) {
+                    mhActiveTexture.invokeExact(GL_TEXTURE0);
+                }
+                if (fboState[0] == 0 || fboState[1] == 0 || fboState[2] != dstW || fboState[3] != dstH) {
+                    deleteBackdropFbo(fboState);
+                    int tex = (int) mhGenTextures.invokeExact();
+                    int fbo = (int) mhGenFramebuffers.invokeExact();
+                    if (tex <= 0 || fbo <= 0) {
+                        if (fbo > 0) mhDeleteFramebuffers.invokeExact(fbo);
+                        if (tex > 0) mhDeleteTextures.invokeExact(tex);
+                        return false;
+                    }
+                    mhBindTexture.invokeExact(GL_TEXTURE_2D, tex);
+                    mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    mhTexParameteri.invokeExact(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    resetUnpackState();
+                    mhTexImage2DByte.invokeExact(GL_TEXTURE_2D, 0, GL_RGBA8, dstW, dstH, 0,
+                            GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
+                    mhBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, fbo);
+                    mhFramebufferTexture2D.invokeExact(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+                    fboState[0] = fbo;
+                    fboState[1] = tex;
+                    fboState[2] = dstW;
+                    fboState[3] = dstH;
+                }
+
+                int srcFbo = prevDrawFbo;
+                int dstFbo = fboState[0];
+                int dstTex = fboState[1];
+
+                mhPushAttrib.invokeExact(GL_SCISSOR_BIT);
+                scissorPushed = true;
+                mhDisableScissorTest.invokeExact();
+
+                mhBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, srcFbo);
+                srcReadBuf = (int) mhGetInteger.invokeExact(GL_READ_BUFFER);
+                if (mhReadBuffer != null) {
+                    mhReadBuffer.invokeExact(srcFbo == 0 ? GL_BACK : GL_COLOR_ATTACHMENT0);
+                }
+                mhBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, dstFbo);
+                if (mhDrawBuffer != null) {
+                    mhDrawBuffer.invokeExact(GL_COLOR_ATTACHMENT0);
+                }
+                mhBlitFramebuffer.invokeExact(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+                long sdlTex = (long) mhGetTextureHandle.invoke(asyncResourceManager, dstTex);
+                if (sdlTex == 0L) {
+                    return false;
+                }
+                Object meta = mhGetTextureMeta.invoke(asyncResourceManager, dstTex);
+                boolean isBgra = false;
+                if (meta != null) {
+                    int fmt = (int) mhMetaSdlFormat.invoke(meta);
+                    isBgra = (fmt == asyncFormatBgraUnorm || fmt == asyncFormatBgraSrgb);
+                }
+
+                mhEndRenderPass.invoke(asyncFrameManager);
+                long copyPass = (long) mhEnsureCopyPass.invoke(asyncFrameManager);
+                if (copyPass == 0L) {
+                    return false;
+                }
+                mhRegTex.invokeExact(asyncTexRegionStruct, sdlTex);
+                mhRegMip.invokeExact(asyncTexRegionStruct, 0);
+                mhRegLayer.invokeExact(asyncTexRegionStruct, 0);
+                mhRegX.invokeExact(asyncTexRegionStruct, 0);
+                mhRegY.invokeExact(asyncTexRegionStruct, 0);
+                mhRegZ.invokeExact(asyncTexRegionStruct, 0);
+                mhRegW.invokeExact(asyncTexRegionStruct, dstW);
+                mhRegH.invokeExact(asyncTexRegionStruct, dstH);
+                mhRegD.invokeExact(asyncTexRegionStruct, 1);
+
+                mhTiBuf.invokeExact(asyncTexTransferStruct, ring.transferBufs[slot]);
+                mhTiOffset.invokeExact(asyncTexTransferStruct, 0);
+                mhTiPixelsPerRow.invokeExact(asyncTexTransferStruct, dstW);
+                mhTiRowsPerLayer.invokeExact(asyncTexTransferStruct, dstH);
+
+                mhSdlDownloadFromTex.invokeExact(copyPass, asyncTexRegionStruct, asyncTexTransferStruct);
+                mhEndCopyPass.invoke(asyncFrameManager);
+
+                long syncId = (long) mhFenceSync.invoke(asyncBackendObj, GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                ring.syncIds[slot] = syncId;
+                ring.widths[slot] = dstW;
+                ring.heights[slot] = dstH;
+                ring.bgras[slot] = isBgra;
+                ring.writeCursor = (slot + 1) & 1;
+                return true;
+            } finally {
+                try {
+                    if (srcReadBuf != 0 && mhReadBuffer != null) {
+                        mhBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, prevDrawFbo);
+                        mhReadBuffer.invokeExact(srcReadBuf);
+                    }
+                    mhBindFramebuffer.invokeExact(GL_READ_FRAMEBUFFER, prevReadFbo);
+                    mhBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+                    if (scissorPushed) {
+                        mhPopAttrib.invokeExact();
+                    }
+                    mhBindTexture.invokeExact(GL_TEXTURE_2D, prevTex0);
+                    if (prevUnit != 0) {
+                        mhActiveTexture.invokeExact(GL_TEXTURE0 + prevUnit);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            System.err.println("[MuoniumPlayer/SDLGPU] 异步背景压入失败: " + t);
+            return false;
+        }
+    }
+
+    public static void deleteAsyncBackdropRing(AsyncBackdropRing ring) {
+        if (ring == null) {
+            return;
+        }
+        for (int i = 0; i < AsyncBackdropRing.SLOTS; i++) {
+            if (ring.syncIds[i] != 0L && asyncBackendObj != null && mhDeleteSync != null) {
+                try {
+                    mhDeleteSync.invoke(asyncBackendObj, ring.syncIds[i]);
+                } catch (Throwable ignored) {
+                }
+            }
+            ring.syncIds[i] = 0L;
+            if (ring.transferBufs[i] != 0L && asyncSdlDevice != 0L && mhSdlReleaseTransferBuf != null) {
+                try {
+                    mhSdlReleaseTransferBuf.invokeExact(asyncSdlDevice, ring.transferBufs[i]);
+                } catch (Throwable ignored) {
+                }
+            }
+            ring.transferBufs[i] = 0L;
+            ring.capacities[i] = 0;
+            ring.widths[i] = 0;
+            ring.heights[i] = 0;
+            ring.bgras[i] = false;
+        }
+        ring.writeCursor = 0;
+        ring.readCursor = 0;
     }
 
     public static boolean supportsTextureStaging() {

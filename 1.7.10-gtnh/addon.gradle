@@ -223,6 +223,68 @@ tasks.named('compileJava', JavaCompile).configure {
                 }
             }
 
+            // 挂钩 GlassBackdrop：在 Angelica SDL_GPU / Vulkan 模式下转发至 SdlGlassBackdrop，
+            // 让真液态玻璃（GlassLiquidSurface / frostedBackdrop / GlassEdgeBatch / bloom）
+            // 在 Vulkan 后端下同样享有实时游戏画面采集与 GPU 预模糊，OpenGL 模式 100% 零改动。
+            if (rel == 'com/muoniumplayer/render/skija/GlassBackdrop.class') {
+                def crGlass = new org.objectweb.asm.ClassReader(bytes)
+                def cwGlass = new org.objectweb.asm.ClassWriter(0)
+                def bridgeOwner = 'com/muoniumplayer/render/skija/AngelicaBackendBridge'
+                def sdlGlassOwner = 'com/muoniumplayer/render/skija/SdlGlassBackdrop'
+                def glassPatched = [0]
+                def glassRoutes = [
+                    'image()Lio/github/humbleui/skija/Image;':             [retOp: org.objectweb.asm.Opcodes.ARETURN, argLoad: 0, stack: 1],
+                    'blurred(F)Lio/github/humbleui/skija/Image;':          [retOp: org.objectweb.asm.Opcodes.ARETURN, argLoad: org.objectweb.asm.Opcodes.FLOAD, stack: 1],
+                    'blurredCached(F)Lio/github/humbleui/skija/Image;':    [retOp: org.objectweb.asm.Opcodes.ARETURN, argLoad: org.objectweb.asm.Opcodes.FLOAD, stack: 1],
+                    'bloom()Lio/github/humbleui/skija/Image;':             [retOp: org.objectweb.asm.Opcodes.ARETURN, argLoad: 0, stack: 1],
+                    'bloomCached()Lio/github/humbleui/skija/Image;':       [retOp: org.objectweb.asm.Opcodes.ARETURN, argLoad: 0, stack: 1],
+                    'width()I':                                            [retOp: org.objectweb.asm.Opcodes.IRETURN, argLoad: 0, stack: 1],
+                    'height()I':                                           [retOp: org.objectweb.asm.Opcodes.IRETURN, argLoad: 0, stack: 1],
+                    'captures()J':                                         [retOp: org.objectweb.asm.Opcodes.LRETURN, argLoad: 0, stack: 2],
+                    'lastCaptureNanos()J':                                 [retOp: org.objectweb.asm.Opcodes.LRETURN, argLoad: 0, stack: 2],
+                    'isBroken()Z':                                         [retOp: org.objectweb.asm.Opcodes.IRETURN, argLoad: 0, stack: 1],
+                    'pushTopmost()Z':                                      [retOp: org.objectweb.asm.Opcodes.IRETURN, argLoad: 0, stack: 1],
+                    'popTopmost(Z)V':                                      [retOp: org.objectweb.asm.Opcodes.RETURN,  argLoad: org.objectweb.asm.Opcodes.ILOAD, stack: 1],
+                    'invalidate()V':                                       [retOp: org.objectweb.asm.Opcodes.RETURN,  argLoad: 0, stack: 1],
+                ]
+                crGlass.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, cwGlass) {
+                    @Override
+                    org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                        def mv = super.visitMethod(access, name, desc, signature, exceptions)
+                        def spec = glassRoutes[name + desc]
+                        if (spec != null) {
+                            glassPatched[0]++
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    def cont = new org.objectweb.asm.Label()
+                                    super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, bridgeOwner, 'isSdlGpu', '()Z', false)
+                                    super.visitJumpInsn(org.objectweb.asm.Opcodes.IFEQ, cont)
+                                    if (spec.argLoad != 0) {
+                                        super.visitVarInsn(spec.argLoad, 0)
+                                    }
+                                    super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, sdlGlassOwner, name, desc, false)
+                                    super.visitInsn(spec.retOp)
+                                    super.visitLabel(cont)
+                                    super.visitFrame(org.objectweb.asm.Opcodes.F_SAME, 0, null, 0, null)
+                                }
+                                @Override
+                                void visitMaxs(int maxStack, int maxLocals) {
+                                    super.visitMaxs(Math.max(maxStack, (int) spec.stack), maxLocals)
+                                }
+                            }
+                        }
+                        return mv
+                    }
+                }, 0)
+                if (glassPatched[0] > 0) {
+                    bytes = cwGlass.toByteArray()
+                    f.bytes = bytes
+                    logger.lifecycle("Hooked ${glassPatched[0]} GlassBackdrop methods for Angelica SDL_GPU/Vulkan Liquid Glass")
+                }
+            }
+
             if (!new String(bytes, 'ISO-8859-1').contains('org/lwjgl/')) return
             def cr = new org.objectweb.asm.ClassReader(bytes)
             boolean alreadyAnnotated = false

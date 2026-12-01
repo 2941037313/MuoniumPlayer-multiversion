@@ -434,6 +434,12 @@ class GtnhCompatTest {
                 assertFalse(ascii.contains("org/lwjgl/opengl/GL"),
                         "Release JAR entry " + isolated + " must not reference org/lwjgl/opengl/GL");
             }
+            String glassAscii = new String(readEntryBytes(jf, "com/muoniumplayer/render/skija/GlassBackdrop.class"),
+                    StandardCharsets.ISO_8859_1);
+            assertTrue(glassAscii.contains("com/muoniumplayer/render/skija/SdlGlassBackdrop"),
+                    "GlassBackdrop must be ASM-hooked to SdlGlassBackdrop for SDL_GPU/Vulkan Liquid Glass");
+            assertNotNull(jf.getJarEntry("com/muoniumplayer/render/skija/SdlGlassBackdrop.class"),
+                    "Missing SdlGlassBackdrop in release JAR");
         }
 
         // Simulate PrismLauncher GTNH LaunchClassLoader where org.slf4j.* is absent from parent classpath
@@ -447,6 +453,46 @@ class GtnhCompatTest {
         } catch (ReflectiveOperationException e) {
             fail("Failed to initialize relocated SLF4J in isolated classloader: " + e);
         }
+    }
+
+    @Test
+    @DisplayName("SdlGlassBackdrop ASM hooks verify cleanly and row flip forces opaque alpha")
+    void sdlGlassBackdropAndFlipMath() throws Exception {
+        // Verify hooked GlassBackdrop passes JVM bytecode verification when invoked
+        assertEquals(0, com.muoniumplayer.render.skija.GlassBackdrop.width());
+        assertEquals(0, com.muoniumplayer.render.skija.GlassBackdrop.height());
+        assertEquals(0L, com.muoniumplayer.render.skija.GlassBackdrop.captures());
+        assertFalse(com.muoniumplayer.render.skija.GlassBackdrop.isBroken());
+        assertNull(com.muoniumplayer.render.skija.GlassBackdrop.image());
+
+        // Verify bottom-up GL_RGBA -> top-down opaque RGBA flip
+        java.nio.ByteBuffer src = java.nio.ByteBuffer.allocateDirect(2 * 2 * 4).order(java.nio.ByteOrder.nativeOrder());
+        java.nio.ByteBuffer dst = java.nio.ByteBuffer.allocateDirect(2 * 2 * 4).order(java.nio.ByteOrder.nativeOrder());
+        // Row 0 (bottom): pixel(0,0)=[10,20,30,0], pixel(1,0)=[40,50,60,128]
+        src.put(new byte[] {10, 20, 30, 0, 40, 50, 60, (byte) 128});
+        // Row 1 (top): pixel(0,1)=[70,80,90,1], pixel(1,1)=[100,110,120,255]
+        src.put(new byte[] {70, 80, 90, 1, 100, 110, 120, (byte) 255});
+        java.lang.reflect.Method flip = com.muoniumplayer.render.skija.AngelicaBackendBridge.class
+                .getDeclaredMethod("flipRowsForceOpaque", java.nio.ByteBuffer.class, java.nio.ByteBuffer.class, int.class, int.class);
+        flip.setAccessible(true);
+        flip.invoke(null, src, dst, 2, 2);
+        // dst Row 0 must be src Row 1 with alpha=255
+        assertEquals(70, dst.get(0) & 0xFF);
+        assertEquals(80, dst.get(1) & 0xFF);
+        assertEquals(90, dst.get(2) & 0xFF);
+        assertEquals(255, dst.get(3) & 0xFF);
+        assertEquals(100, dst.get(4) & 0xFF);
+        assertEquals(255, dst.get(7) & 0xFF);
+        // dst Row 1 must be src Row 0 with alpha=255
+        assertEquals(10, dst.get(8) & 0xFF);
+        assertEquals(20, dst.get(9) & 0xFF);
+        assertEquals(30, dst.get(10) & 0xFF);
+        assertEquals(255, dst.get(11) & 0xFF);
+        assertEquals(40, dst.get(12) & 0xFF);
+        assertEquals(255, dst.get(15) & 0xFF);
+
+        com.muoniumplayer.render.skija.SdlGlassBackdrop.invalidate();
+        assertNull(com.muoniumplayer.render.skija.SdlGlassBackdrop.image());
     }
 
     private static String readEntry(JarFile jf, String name) throws IOException {

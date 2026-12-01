@@ -139,6 +139,7 @@ public final class SkijaHost {
     private static long sdlLastHudRenderNs;
     private static int sdlCachedGuiW;
     private static int sdlCachedGuiH;
+    private static net.minecraft.client.gui.GuiScreen lastSdlBackdropScreen;
 
     private static float parseSdlScale() {
         String raw = System.getProperty("muonium.skija.sdlScale");
@@ -558,6 +559,21 @@ public final class SkijaHost {
                     + ", scale=" + SDL_RASTER_SCALE + ", hudHz=" + SDL_HUD_HZ + "）");
         }
         long t0 = PROFILE ? System.nanoTime() : 0L;
+        Minecraft clientForBackdrop = Minecraft.getMinecraft();
+        net.minecraft.client.gui.GuiScreen openScreen = clientForBackdrop == null ? null : clientForBackdrop.currentScreen;
+        float frameTime = partialTickOf(clientForBackdrop);
+        if (frameTime != lastImmediateBackdropFrameTime || openScreen != lastSdlBackdropScreen) {
+            SdlGlassBackdrop.captureNow(pixelWidth, pixelHeight, openScreen != null, sdlSkiaContext, sdlHiddenGl);
+            lastImmediateBackdropFrameTime = frameTime;
+            lastSdlBackdropScreen = openScreen;
+        } else {
+            SdlGlassBackdrop.pollPendingAsync(sdlSkiaContext, sdlHiddenGl);
+        }
+        long tBg = PROFILE ? System.nanoTime() : 0L;
+        if (PROFILE) {
+            profBackdropNs += (tBg - t0);
+            t0 = tBg;
+        }
         int prevUnit = AngelicaBackendBridge.getActiveTextureUnit();
         int prevTex = AngelicaBackendBridge.getBoundTexture2D();
         try {
@@ -840,9 +856,11 @@ public final class SkijaHost {
     }
 
     private static void closeSdlGpuResources() {
+        SdlGlassBackdrop.invalidate();
         closeSdlGpuSurfacesOnly();
         closeSdlHiddenGlContext();
         sdlHiddenGlAttempted = false;
+        lastSdlBackdropScreen = null;
         if (sdlCompositeTex > 0) {
             AngelicaBackendBridge.deleteTexture(sdlCompositeTex);
             sdlCompositeTex = 0;
@@ -1567,12 +1585,20 @@ public final class SkijaHost {
     }
 
     public static void captureTopmostBackdrop() {
-        if (!inFrame || disabled || sdlGpuMode || savedFbo < 0) {
+        if (!inFrame || disabled) {
             return;
         }
         try {
             Minecraft client = Minecraft.getMinecraft();
             if (client == null || client.currentScreen == null) {
+                return;
+            }
+            if (sdlGpuMode) {
+                SdlGlassBackdrop.captureTopmostNow(
+                        client.displayWidth, client.displayHeight, sdlSkiaContext, sdlHiddenGl);
+                return;
+            }
+            if (savedFbo < 0) {
                 return;
             }
             GlassBackdrop.captureTopmostNow(savedFbo, client.displayWidth, client.displayHeight);
