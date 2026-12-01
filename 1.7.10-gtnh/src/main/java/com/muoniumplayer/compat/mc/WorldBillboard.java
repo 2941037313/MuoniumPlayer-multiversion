@@ -234,6 +234,9 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         lastBoundTex = 0;
         active = true;
         recomputeMvp();
+        if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+            com.muoniumplayer.render.skija.AngelicaBackendBridge.beginWorldLyricsPass(projMat);
+        }
         return true;
     }
 
@@ -242,6 +245,9 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         try {
             flushAll();
         } finally {
+            if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+                com.muoniumplayer.render.skija.AngelicaBackendBridge.endWorldLyricsPass();
+            }
             active = false;
             pipelineBound = false;
             lastAdditiveSet = false;
@@ -257,6 +263,14 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
 
     private boolean ensureGl() {
         if (glReady) {
+            return true;
+        }
+        if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+            if (!com.muoniumplayer.render.skija.AngelicaBackendBridge.ensureGlsm()) {
+                glFailed = true;
+                return false;
+            }
+            glReady = true;
             return true;
         }
         try {
@@ -460,6 +474,11 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         }
         // 本帧如有新烘焙上传的字形页，绘制前每页最多重生成一次 mipmap
         LyricGlyphAtlasBridge.flushDirtyMipmaps();
+        if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+            com.muoniumplayer.render.skija.AngelicaBackendBridge.drawWorldQuadBucket(
+                    projMat, mvStack[stackDepth], texId, additive, verts, floatCount);
+            return;
+        }
         int vertCount = floatCount / FLOATS_PER_VERTEX;
 
         if (!pipelineBound) {
@@ -1278,6 +1297,24 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
         }
 
         static GlTex allocate(int capW, int capH, boolean mip) {
+            if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+                int prevTex = com.muoniumplayer.render.skija.AngelicaBackendBridge.getBoundTexture2D();
+                ByteBuffer zeros = MemoryUtil.memCalloc(capW * capH * 4);
+                try {
+                    int id = com.muoniumplayer.render.skija.AngelicaBackendBridge.genTexture();
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.bindTexture2D(id);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_MAX_LEVEL, 0);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.texImage2DRgba(capW, capH, zeros);
+                    return new GlTex(id, capW, capH, -1);
+                } finally {
+                    MemoryUtil.memFree(zeros);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.bindTexture2D(prevTex);
+                }
+            }
             int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
             int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
@@ -1333,6 +1370,37 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
 
         private void uploadSubInternal(int w, int h, int[] px, boolean abgr) {
             if (id == 0 || px.length < w * h) return;
+            if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+                int prevTex = com.muoniumplayer.render.skija.AngelicaBackendBridge.getBoundTexture2D();
+                ByteBuffer buf = MemoryUtil.memAlloc(w * h * 4);
+                try {
+                    int count = w * h;
+                    if (abgr) {
+                        for (int i = 0; i < count; i++) {
+                            int p = px[i];
+                            buf.put((byte) (p & 0xFF));
+                            buf.put((byte) ((p >>> 8) & 0xFF));
+                            buf.put((byte) ((p >>> 16) & 0xFF));
+                            buf.put((byte) ((p >>> 24) & 0xFF));
+                        }
+                    } else {
+                        for (int i = 0; i < count; i++) {
+                            int p = px[i];
+                            buf.put((byte) ((p >>> 16) & 0xFF));
+                            buf.put((byte) ((p >>> 8) & 0xFF));
+                            buf.put((byte) (p & 0xFF));
+                            buf.put((byte) ((p >>> 24) & 0xFF));
+                        }
+                    }
+                    buf.flip();
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.bindTexture2D(id);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.texSubImage2DRgba(0, 0, w, h, buf);
+                } finally {
+                    MemoryUtil.memFree(buf);
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.bindTexture2D(prevTex);
+                }
+                return;
+            }
             int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
             int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
@@ -1384,7 +1452,11 @@ public final class WorldBillboard implements WorldLyricsRenderer.Host {
 
         void delete() {
             if (id != 0) {
-                GL11.glDeleteTextures(id);
+                if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+                    com.muoniumplayer.render.skija.AngelicaBackendBridge.deleteTexture(id);
+                } else {
+                    GL11.glDeleteTextures(id);
+                }
                 id = 0;
             }
         }

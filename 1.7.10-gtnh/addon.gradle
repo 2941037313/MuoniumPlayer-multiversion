@@ -156,6 +156,73 @@ tasks.named('compileJava', JavaCompile).configure {
                 }
             }
 
+            if (rel == 'com/muoniumplayer/render/skija/SkijaImages.class') {
+                def bridgeOwner = 'com/muoniumplayer/render/skija/AngelicaBackendBridge'
+                def crImg = new org.objectweb.asm.ClassReader(bytes)
+                def cwImg = new org.objectweb.asm.ClassWriter(0)
+                boolean[] imgPatched = [false] as boolean[]
+                crImg.accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, cwImg) {
+                    @Override
+                    org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        def mv = super.visitMethod(access, name, desc, sig, ex)
+                        if (name == 'wrap' && desc == '(III)Lio/github/humbleui/skija/Image;') {
+                            imgPatched[0] = true
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    def cont = new org.objectweb.asm.Label()
+                                    super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, bridgeOwner, 'isSdlGpu', '()Z', false)
+                                    super.visitJumpInsn(org.objectweb.asm.Opcodes.IFEQ, cont)
+                                    super.visitVarInsn(org.objectweb.asm.Opcodes.ILOAD, 0)
+                                    super.visitVarInsn(org.objectweb.asm.Opcodes.ILOAD, 1)
+                                    super.visitVarInsn(org.objectweb.asm.Opcodes.ILOAD, 2)
+                                    super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, bridgeOwner, 'wrapRasterImage', '(III)Lio/github/humbleui/skija/Image;', false)
+                                    super.visitInsn(org.objectweb.asm.Opcodes.ARETURN)
+                                    super.visitLabel(cont)
+                                    super.visitFrame(org.objectweb.asm.Opcodes.F_SAME, 0, null, 0, null)
+                                }
+                                @Override
+                                void visitMaxs(int maxStack, int maxLocals) {
+                                    super.visitMaxs(Math.max(maxStack, 3), maxLocals)
+                                }
+                            }
+                        }
+                        if (name == 'invalidate' && desc == '(I)V') {
+                            imgPatched[0] = true
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    super.visitVarInsn(org.objectweb.asm.Opcodes.ILOAD, 0)
+                                    super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, bridgeOwner, 'invalidateRasterImage', '(I)V', false)
+                                }
+                                @Override
+                                void visitMaxs(int maxStack, int maxLocals) {
+                                    super.visitMaxs(Math.max(maxStack, 1), maxLocals)
+                                }
+                            }
+                        }
+                        if (name == 'clear' && desc == '()V') {
+                            imgPatched[0] = true
+                            return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, mv) {
+                                @Override
+                                void visitCode() {
+                                    super.visitCode()
+                                    super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, bridgeOwner, 'clearRasterImages', '()V', false)
+                                }
+                            }
+                        }
+                        return mv
+                    }
+                }, 0)
+                if (imgPatched[0]) {
+                    bytes = cwImg.toByteArray()
+                    f.bytes = bytes
+                    logger.lifecycle("Hooked SkijaImages for Angelica SDL_GPU/Vulkan raster texture fallback")
+                }
+            }
+
             if (!new String(bytes, 'ISO-8859-1').contains('org/lwjgl/')) return
             def cr = new org.objectweb.asm.ClassReader(bytes)
             boolean alreadyAnnotated = false

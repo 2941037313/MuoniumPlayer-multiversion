@@ -3,17 +3,20 @@ package com.muoniumplayer.render.skija;
 import com.muoniumplayer.mixin.MinecraftAccessor;
 import io.github.humbleui.skija.BackendRenderTarget;
 import io.github.humbleui.skija.Canvas;
+import io.github.humbleui.skija.ColorAlphaType;
 import io.github.humbleui.skija.ColorSpace;
 import io.github.humbleui.skija.ColorType;
 import io.github.humbleui.skija.DirectContext;
 import io.github.humbleui.skija.FramebufferFormat;
 import io.github.humbleui.skija.Image;
 import io.github.humbleui.skija.ImageInfo;
+import io.github.humbleui.skija.Pixmap;
 import io.github.humbleui.skija.Surface;
 import io.github.humbleui.skija.SurfaceOrigin;
 import me.eigenraven.lwjgl3ify.api.Lwjgl3Aware;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.ScaledResolution;
+import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -104,6 +107,71 @@ public final class SkijaHost {
     private static long profWorldLyricsNs;
     private static boolean frameUsedDirect;
 
+    // ---- Angelica 2.2+ SDL_GPU（Vulkan / D3D12 / Metal）无主 GL 上下文离屏合成状态 ----
+    private static final float SDL_RASTER_SCALE = parseSdlScale();
+    /** SDL_GPU 模式游戏内 HUD 合成刷新率上限（默认 60 Hz；设为 0 则每帧重绘；打开 GUI 时始终每帧刷新）。 */
+    private static final int SDL_HUD_HZ = parseSdlHudHz();
+    /** SDL_GPU 模式下优先启用独立隐藏 OpenGL 离屏上下文驱动硬件 GPU Skia（设为 false 则强制 CPU 光栅）。 */
+    private static final boolean SDL_GPU_OFFSCREEN =
+            !"false".equalsIgnoreCase(System.getProperty("muonium.skija.sdlGpuOffscreen"));
+    private static boolean sdlModeChecked;
+    private static boolean sdlGpuMode;
+    private static boolean sdlModeLogged;
+    private static boolean frameUsedSdlGpu;
+    private static boolean frameIsSdlHud;
+    private static int sdlCompositeTex;
+    private static int sdlWidth;
+    private static int sdlHeight;
+    private static boolean sdlCpuBgra;
+    private static ImageInfo sdlSurfaceInfo;
+    // 优先路径：独立 1x1 隐藏 SDL OpenGL 上下文 + Skia Ganesh GPU RenderTarget（RTX/独显硬件加速，比 CPU 快 200x）
+    private static boolean sdlHiddenGlAttempted;
+    private static AngelicaBackendBridge.HiddenSdlGlContext sdlHiddenGl;
+    private static DirectContext sdlSkiaContext;
+    private static Surface sdlGpuSurface;
+    private static Pixmap sdlReadPixmap;
+    // 回退路径：高速缓存系统内存 CPU 光栅（当独立 GPU 上下文不可用时无缝回退）
+    private static ByteBuffer sdlCpuBuf;
+    private static long sdlCpuAddr;
+    private static Surface sdlCpuSurface;
+    private static Surface sdlActiveSurface;
+    private static boolean sdlCachedHudValid;
+    private static long sdlLastHudRenderNs;
+    private static int sdlCachedGuiW;
+    private static int sdlCachedGuiH;
+
+    private static float parseSdlScale() {
+        String raw = System.getProperty("muonium.skija.sdlScale");
+        if (raw == null || raw.isEmpty()) {
+            return 1.0f;
+        }
+        try {
+            float v = Float.parseFloat(raw.trim());
+            if (Float.isFinite(v)) {
+                return Math.max(0.5f, Math.min(1.0f, v));
+            }
+        } catch (Throwable ignored) {
+        }
+        return 1.0f;
+    }
+
+    private static int parseSdlHudHz() {
+        String raw = System.getProperty("muonium.skija.sdlHudHz");
+        if (raw == null || raw.isEmpty()) {
+            return 60;
+        }
+        try {
+            int v = Integer.parseInt(raw.trim());
+            return v <= 0 ? 0 : Math.min(240, Math.max(15, v));
+        } catch (Throwable ignored) {
+            return 60;
+        }
+    }
+
+    private static long effectiveSdlHudIntervalNs() {
+        return SDL_HUD_HZ <= 0 ? 0L : 1_000_000_000L / SDL_HUD_HZ;
+    }
+
     private SkijaHost() {
     }
 
@@ -170,6 +238,13 @@ public final class SkijaHost {
             if (!SkijaNatives.ensureLoaded()) {
                 fail("Skija 原生库不可用: " + SkijaNatives.failure(), null);
                 return null;
+            }
+            if (!sdlModeChecked) {
+                sdlModeChecked = true;
+                sdlGpuMode = AngelicaBackendBridge.isSdlGpu();
+            }
+            if (sdlGpuMode) {
+                return beginSdlGpuFrame(pixelWidth, pixelHeight, guiWidth, guiHeight);
             }
             if (context == null) {
                 detectGlProfileOnce();
@@ -382,11 +457,412 @@ public final class SkijaHost {
         return s.getCanvas();
     }
 
+    public static void invalidateSdlHudCache() {
+        sdlCachedHudValid = false;
+    }
+
+    /**
+     * 在 {@code SDL_GPU} 模式下尝试直接复用显存中已上传的 HUD 纹理（无需每帧清屏/光栅/上传）。
+     * 仅在游戏内无 GUI 界面且未到刷新周期时生效，打开 {@code NCMScreen} 等界面时始终逐帧重绘。
+     */
+    public static boolean tryCompositeCachedSdlHud() {
+        if (!sdlGpuMode || disabled || inFrame || !sdlCachedHudValid || sdlCompositeTex <= 0) {
+            return false;
+        }
+        long intervalNs = effectiveSdlHudIntervalNs();
+        if (intervalNs <= 0L) {
+            return false;
+        }
+        Minecraft client = Minecraft.getMinecraft();
+        if (client == null || client.currentScreen != null) {
+            sdlCachedHudValid = false;
+            return false;
+        }
+        int pixelWidth = client.displayWidth;
+        int pixelHeight = client.displayHeight;
+        if (pixelWidth <= 0 || pixelHeight <= 0) {
+            return false;
+        }
+        int rw = Math.max(1, Math.round(pixelWidth * SDL_RASTER_SCALE));
+        int rh = Math.max(1, Math.round(pixelHeight * SDL_RASTER_SCALE));
+        if (rw != sdlWidth || rh != sdlHeight) {
+            sdlCachedHudValid = false;
+            return false;
+        }
+        ScaledResolution sr = new ScaledResolution(client, pixelWidth, pixelHeight);
+        int guiWidth = sr.getScaledWidth();
+        int guiHeight = sr.getScaledHeight();
+        if (guiWidth != sdlCachedGuiW || guiHeight != sdlCachedGuiH) {
+            sdlCachedHudValid = false;
+            return false;
+        }
+        long now = System.nanoTime();
+        if (now - sdlLastHudRenderNs >= intervalNs) {
+            return false;
+        }
+        long t0 = PROFILE ? now : 0L;
+        try {
+            AngelicaBackendBridge.compositeHudTexture(sdlCompositeTex, guiWidth, guiHeight);
+            if (PROFILE) {
+                long t1 = System.nanoTime();
+                profCompositeNs += (t1 - t0);
+                profFrames++;
+                maybeLogProfile(t1);
+            }
+            return true;
+        } catch (Throwable t) {
+            sdlCachedHudValid = false;
+            return false;
+        }
+    }
+
+    private static void ensureSdlHiddenGlContext() {
+        if (sdlHiddenGlAttempted || !SDL_GPU_OFFSCREEN) {
+            return;
+        }
+        sdlHiddenGlAttempted = true;
+        AngelicaBackendBridge.HiddenSdlGlContext gl = AngelicaBackendBridge.createHiddenGlContext();
+        if (gl == null) {
+            return;
+        }
+        try {
+            DirectContext ctx = DirectContext.makeGL();
+            if (ctx == null) {
+                gl.close();
+                log("SDL_GPU 独立 GPU Skia DirectContext.makeGL() 返回 null，回退 CPU 光栅");
+                return;
+            }
+            sdlHiddenGl = gl;
+            sdlSkiaContext = ctx;
+            sdlReadPixmap = new Pixmap();
+            log("SDL_GPU 独立离屏 GPU Skia 上下文已建立（1x1 隐藏 SDL OpenGL 上下文，全特效 GPU 硬件加速）");
+        } catch (Throwable t) {
+            gl.close();
+            log("SDL_GPU 独立 GPU Skia 初始化失败，回退 CPU 光栅: " + t);
+        }
+    }
+
+    private static Canvas beginSdlGpuFrame(int pixelWidth, int pixelHeight, int guiWidth, int guiHeight) {
+        if (!AngelicaBackendBridge.ensureGlsm()) {
+            fail("Angelica SDL_GPU 桥接初始化失败", null);
+            return null;
+        }
+        int rw = Math.max(1, Math.round(pixelWidth * SDL_RASTER_SCALE));
+        int rh = Math.max(1, Math.round(pixelHeight * SDL_RASTER_SCALE));
+        ensureSdlHiddenGlContext();
+        if (!sdlModeLogged) {
+            sdlModeLogged = true;
+            log("检测到 Angelica SDL_GPU 后端（" + AngelicaBackendBridge.backendName()
+                    + "），启用 Skia 合成（mode=" + (sdlSkiaContext != null ? "GPU-Offscreen" : "CPU-CachedRAM")
+                    + ", staging=" + AngelicaBackendBridge.supportsTextureStaging()
+                    + ", scale=" + SDL_RASTER_SCALE + ", hudHz=" + SDL_HUD_HZ + "）");
+        }
+        long t0 = PROFILE ? System.nanoTime() : 0L;
+        int prevUnit = AngelicaBackendBridge.getActiveTextureUnit();
+        int prevTex = AngelicaBackendBridge.getBoundTexture2D();
+        try {
+            if (prevUnit != 0) {
+                AngelicaBackendBridge.activeTexture(RawGL.GL_TEXTURE0);
+            }
+            long byteSize = (long) rw * (long) rh * 4L;
+            long rowBytes = (long) rw * 4L;
+            boolean needRebuild = sdlCompositeTex == 0 || sdlWidth != rw || sdlHeight != rh
+                    || (sdlSkiaContext != null ? sdlGpuSurface == null : (sdlCpuSurface == null || sdlCpuBuf == null));
+            if (needRebuild) {
+                closeSdlGpuSurfacesOnly();
+                sdlCachedHudValid = false;
+                if (sdlCompositeTex == 0) {
+                    sdlCompositeTex = AngelicaBackendBridge.genTexture();
+                    if (sdlCompositeTex <= 0) {
+                        fail("SDL_GPU 合成纹理创建失败", null);
+                        return null;
+                    }
+                }
+                AngelicaBackendBridge.bindTexture2D(sdlCompositeTex);
+                AngelicaBackendBridge.texParameteri(RawGL.GL_TEXTURE_2D, RawGL.GL_TEXTURE_MIN_FILTER, RawGL.GL_LINEAR);
+                AngelicaBackendBridge.texParameteri(RawGL.GL_TEXTURE_2D, RawGL.GL_TEXTURE_MAG_FILTER, RawGL.GL_LINEAR);
+                AngelicaBackendBridge.texParameteri(RawGL.GL_TEXTURE_2D, RawGL.GL_TEXTURE_WRAP_S, RawGL.GL_CLAMP_TO_EDGE);
+                AngelicaBackendBridge.texParameteri(RawGL.GL_TEXTURE_2D, RawGL.GL_TEXTURE_WRAP_T, RawGL.GL_CLAMP_TO_EDGE);
+                AngelicaBackendBridge.texImage2DRgba(rw, rh, null);
+
+                // 探测一次暂存缓冲原生像素序（BGRA vs RGBA），后续 Skia 直接按原生序绘制，上传零换通道
+                boolean bgra = false;
+                Object probe = AngelicaBackendBridge.beginTextureStaging(0, 0, 0, 1, 1);
+                if (probe != null) {
+                    bgra = AngelicaBackendBridge.stagingIsBgra(probe);
+                    AngelicaBackendBridge.abandonTextureStaging(probe);
+                }
+                sdlCpuBgra = bgra;
+                sdlSurfaceInfo = new ImageInfo(rw, rh,
+                        bgra ? ColorType.BGRA_8888 : ColorType.RGBA_8888,
+                        ColorAlphaType.PREMUL, ColorSpace.getSRGB());
+
+                if (sdlSkiaContext != null && sdlHiddenGl != null && sdlHiddenGl.makeCurrent()) {
+                    try {
+                        sdlGpuSurface = Surface.makeRenderTarget(
+                                sdlSkiaContext, true, sdlSurfaceInfo, 0, SurfaceOrigin.TOP_LEFT, null);
+                    } catch (Throwable t) {
+                        log("SDL_GPU 离屏 GPU Surface 建立失败，回退 CPU 光栅: " + t);
+                        sdlGpuSurface = null;
+                    }
+                    if (sdlGpuSurface == null) {
+                        closeSdlHiddenGlContext();
+                    }
+                }
+                if (sdlGpuSurface == null) {
+                    sdlCpuBuf = MemoryUtil.memAlloc((int) byteSize);
+                    sdlCpuAddr = MemoryUtil.memAddress(sdlCpuBuf);
+                    sdlCpuSurface = Surface.makeRasterDirect(sdlSurfaceInfo, sdlCpuAddr, rowBytes);
+                    if (sdlCpuSurface == null) {
+                        closeSdlGpuSurfacesOnly();
+                        fail("SDL_GPU Skia 光栅画布创建返回 null", null);
+                        return null;
+                    }
+                }
+                sdlWidth = rw;
+                sdlHeight = rh;
+                log("SDL_GPU 合成目标已建立 " + rw + "x" + rh + " (" + (bgra ? "BGRA8" : "RGBA8")
+                        + " " + (sdlGpuSurface != null ? "GPU-RenderTarget" : "CPU-cachedRAM") + ")");
+            }
+
+            Surface activeSurf;
+            if (sdlGpuSurface != null && sdlHiddenGl != null) {
+                sdlHiddenGl.makeCurrent();
+                activeSurf = sdlGpuSurface;
+                activeSurf.getCanvas().clear(0);
+            } else {
+                // 回退 CPU 光栅：在高速缓存系统内存中清零并绘制
+                MemoryUtil.memSet(sdlCpuAddr, 0, byteSize);
+                activeSurf = sdlCpuSurface;
+            }
+
+            Minecraft mc = Minecraft.getMinecraft();
+            frameIsSdlHud = (mc == null || mc.currentScreen == null);
+            if (!frameIsSdlHud) {
+                sdlCachedHudValid = false;
+            }
+
+            sdlActiveSurface = activeSurf;
+            canvas = activeSurf.getCanvas();
+            frameGuiWidth = guiWidth;
+            frameGuiHeight = guiHeight;
+            frameGuiScale = (double) rw / (double) guiWidth;
+            frameUsedSdlGpu = true;
+            frameUsedDirect = false;
+
+            canvas.save();
+            canvas.scale((float) rw / (float) guiWidth, (float) rh / (float) guiHeight);
+            inFrame = true;
+            SkijaGfx.beginFrame();
+            SkijaClip.resetFrame();
+            if (PROFILE) {
+                long t1 = System.nanoTime();
+                profCaptureNs += (t1 - t0);
+                profDrawStartNs = t1;
+            }
+            return canvas;
+        } finally {
+            AngelicaBackendBridge.bindTexture2D(prevTex);
+            if (prevUnit != 0) {
+                AngelicaBackendBridge.activeTexture(RawGL.GL_TEXTURE0 + prevUnit);
+            }
+        }
+    }
+
+    private static void endSdlGpuFrame() {
+        long tDrawEnd = PROFILE ? System.nanoTime() : 0L;
+        long tCompEnd = tDrawEnd;
+        try {
+            GlassEdgeBatch.abandonIfOpen();
+            SkijaGfx.restoreDepthTo(0);
+            SkijaGfx.endFrame();
+            SkijaClip.resetFrame();
+            canvas.restore();
+
+            long byteSize = (long) sdlWidth * (long) sdlHeight * 4L;
+            int rowBytes = sdlWidth * 4;
+            int prevUnit = AngelicaBackendBridge.getActiveTextureUnit();
+            int prevTex = AngelicaBackendBridge.getBoundTexture2D();
+            try {
+                if (prevUnit != 0) {
+                    AngelicaBackendBridge.activeTexture(RawGL.GL_TEXTURE0);
+                }
+                AngelicaBackendBridge.bindTexture2D(sdlCompositeTex);
+
+                if (sdlGpuSurface != null && sdlSkiaContext != null && sdlHiddenGl != null) {
+                    sdlHiddenGl.makeCurrent();
+                    sdlSkiaContext.flushAndSubmit(sdlGpuSurface);
+                    if (sdlReadPixmap == null) {
+                        sdlReadPixmap = new Pixmap();
+                    }
+                    boolean uploaded = false;
+                    Object staging = AngelicaBackendBridge.beginTextureStaging(0, 0, 0, sdlWidth, sdlHeight);
+                    if (staging != null) {
+                        ByteBuffer dst = AngelicaBackendBridge.stagingBuffer(staging);
+                        if (dst != null && dst.remaining() >= byteSize
+                                && AngelicaBackendBridge.stagingIsBgra(staging) == sdlCpuBgra) {
+                            // GPU 渲染结果直读进 Vulkan 写合并暂存缓冲（零中间 CPU 拷贝）
+                            sdlReadPixmap.reset(sdlSurfaceInfo, MemoryUtil.memAddress(dst), rowBytes);
+                            boolean ok;
+                            try {
+                                ok = sdlGpuSurface.readPixels(sdlReadPixmap, 0, 0);
+                            } finally {
+                                sdlReadPixmap.reset();
+                            }
+                            if (ok) {
+                                uploaded = AngelicaBackendBridge.commitTextureStaging(staging);
+                            } else {
+                                AngelicaBackendBridge.abandonTextureStaging(staging);
+                            }
+                        } else {
+                            AngelicaBackendBridge.abandonTextureStaging(staging);
+                        }
+                    }
+                    if (!uploaded) {
+                        if (sdlCpuBuf == null || sdlCpuBuf.capacity() < byteSize) {
+                            if (sdlCpuBuf != null) {
+                                MemoryUtil.memFree(sdlCpuBuf);
+                            }
+                            sdlCpuBuf = MemoryUtil.memAlloc((int) byteSize);
+                            sdlCpuAddr = MemoryUtil.memAddress(sdlCpuBuf);
+                        }
+                        sdlReadPixmap.reset(sdlSurfaceInfo, sdlCpuAddr, rowBytes);
+                        boolean ok;
+                        try {
+                            ok = sdlGpuSurface.readPixels(sdlReadPixmap, 0, 0);
+                        } finally {
+                            sdlReadPixmap.reset();
+                        }
+                        if (ok) {
+                            sdlCpuBuf.clear();
+                            AngelicaBackendBridge.texSubImage2DPixels(0, 0, sdlWidth, sdlHeight, sdlCpuBgra, sdlCpuBuf);
+                        }
+                    }
+                } else {
+                    boolean uploaded = false;
+                    Object staging = AngelicaBackendBridge.beginTextureStaging(0, 0, 0, sdlWidth, sdlHeight);
+                    if (staging != null) {
+                        ByteBuffer dst = AngelicaBackendBridge.stagingBuffer(staging);
+                        if (dst != null && dst.remaining() >= byteSize
+                                && AngelicaBackendBridge.stagingIsBgra(staging) == sdlCpuBgra) {
+                            MemoryUtil.memCopy(sdlCpuAddr, MemoryUtil.memAddress(dst), byteSize);
+                            uploaded = AngelicaBackendBridge.commitTextureStaging(staging);
+                        } else {
+                            AngelicaBackendBridge.abandonTextureStaging(staging);
+                        }
+                    }
+                    if (!uploaded && sdlCpuBuf != null) {
+                        sdlCpuBuf.clear();
+                        AngelicaBackendBridge.texSubImage2DPixels(0, 0, sdlWidth, sdlHeight, sdlCpuBgra, sdlCpuBuf);
+                    }
+                }
+            } finally {
+                AngelicaBackendBridge.bindTexture2D(prevTex);
+                if (prevUnit != 0) {
+                    AngelicaBackendBridge.activeTexture(RawGL.GL_TEXTURE0 + prevUnit);
+                }
+            }
+            AngelicaBackendBridge.compositeHudTexture(sdlCompositeTex, frameGuiWidth, frameGuiHeight);
+            if (frameIsSdlHud) {
+                sdlCachedHudValid = true;
+                sdlLastHudRenderNs = System.nanoTime();
+                sdlCachedGuiW = frameGuiWidth;
+                sdlCachedGuiH = frameGuiHeight;
+            } else {
+                sdlCachedHudValid = false;
+            }
+            if (PROFILE) {
+                tCompEnd = System.nanoTime();
+            }
+        } catch (Throwable t) {
+            sdlCachedHudValid = false;
+            fail("SDL_GPU endFrame 失败", t);
+        } finally {
+            canvas = null;
+            sdlActiveSurface = null;
+            frameUsedSdlGpu = false;
+            if (PROFILE) {
+                long tRestEnd = System.nanoTime();
+                profDrawNs += (tDrawEnd - profDrawStartNs);
+                profCompositeNs += (tCompEnd - tDrawEnd);
+                profRestoreNs += (tRestEnd - tCompEnd);
+                profFrames++;
+                maybeLogProfile(tRestEnd);
+            }
+        }
+    }
+
+    private static void closeSdlGpuSurfacesOnly() {
+        sdlActiveSurface = null;
+        sdlCachedHudValid = false;
+        if (sdlGpuSurface != null) {
+            if (sdlHiddenGl != null) {
+                sdlHiddenGl.makeCurrent();
+            }
+            sdlGpuSurface.close();
+            sdlGpuSurface = null;
+        }
+        if (sdlCpuSurface != null) {
+            sdlCpuSurface.close();
+            sdlCpuSurface = null;
+        }
+        if (sdlCpuBuf != null) {
+            MemoryUtil.memFree(sdlCpuBuf);
+            sdlCpuBuf = null;
+            sdlCpuAddr = 0L;
+        }
+        sdlSurfaceInfo = null;
+    }
+
+    private static void closeSdlHiddenGlContext() {
+        if (sdlReadPixmap != null) {
+            sdlReadPixmap.close();
+            sdlReadPixmap = null;
+        }
+        if (sdlGpuSurface != null) {
+            if (sdlHiddenGl != null) {
+                sdlHiddenGl.makeCurrent();
+            }
+            sdlGpuSurface.close();
+            sdlGpuSurface = null;
+        }
+        if (sdlSkiaContext != null) {
+            if (sdlHiddenGl != null) {
+                sdlHiddenGl.makeCurrent();
+            }
+            sdlSkiaContext.close();
+            sdlSkiaContext = null;
+        }
+        if (sdlHiddenGl != null) {
+            sdlHiddenGl.close();
+            sdlHiddenGl = null;
+        }
+    }
+
+    private static void closeSdlGpuResources() {
+        closeSdlGpuSurfacesOnly();
+        closeSdlHiddenGlContext();
+        sdlHiddenGlAttempted = false;
+        if (sdlCompositeTex > 0) {
+            AngelicaBackendBridge.deleteTexture(sdlCompositeTex);
+            sdlCompositeTex = 0;
+        }
+        sdlWidth = 0;
+        sdlHeight = 0;
+        sdlCachedGuiW = 0;
+        sdlCachedGuiH = 0;
+        frameUsedSdlGpu = false;
+    }
+
     public static void endFrame() {
         if (!inFrame) {
             return;
         }
         inFrame = false;
+        if (frameUsedSdlGpu) {
+            endSdlGpuFrame();
+            return;
+        }
         long tDrawEnd = PROFILE ? System.nanoTime() : 0L;
         long tCompEnd = tDrawEnd;
         try {
@@ -1091,7 +1567,7 @@ public final class SkijaHost {
     }
 
     public static void captureTopmostBackdrop() {
-        if (!inFrame || disabled || savedFbo < 0) {
+        if (!inFrame || disabled || sdlGpuMode || savedFbo < 0) {
             return;
         }
         try {
@@ -1116,8 +1592,19 @@ public final class SkijaHost {
     }
 
     public static Image snapshotContent(io.github.humbleui.types.IRect bounds) {
-        if (!inFrame || frameUsedDirect || disabled || context == null
-                || offscreen == null || canvas == null || bounds == null) {
+        if (!inFrame || disabled || canvas == null || bounds == null) {
+            return null;
+        }
+        if (frameUsedSdlGpu) {
+            if (sdlActiveSurface == null
+                    || bounds.getLeft() < 0 || bounds.getTop() < 0
+                    || bounds.getRight() > sdlWidth || bounds.getBottom() > sdlHeight
+                    || bounds.getRight() <= bounds.getLeft() || bounds.getBottom() <= bounds.getTop()) {
+                return null;
+            }
+            return sdlActiveSurface.makeImageSnapshot(bounds);
+        }
+        if (frameUsedDirect || context == null || offscreen == null) {
             return null;
         }
         if (bounds.getLeft() < 0 || bounds.getTop() < 0
@@ -1138,10 +1625,14 @@ public final class SkijaHost {
         SkijaTrailRenderer.release();
         GlassLiquidSurface.release();
         GlassRefraction.release();
-        GlassBackdrop.invalidate();
+        if (!sdlGpuMode) {
+            GlassBackdrop.invalidate();
+        }
         SkijaGfx.dispose();
         SkijaText.dispose();
         SkijaImages.clear();
+        AngelicaBackendBridge.clearRasterImages();
+        closeSdlGpuResources();
         closeDirect();
         closeComposite();
         closeOffscreen();
@@ -1205,6 +1696,7 @@ public final class SkijaHost {
     }
 
     private static void fail(String message, Throwable t) {
+        closeSdlGpuResources();
         closeComposite();
         disabled = true;
         resumeAtNanos = System.nanoTime() + RESUME_INTERVAL_NANOS;

@@ -214,6 +214,29 @@ public final class WorldLyricsBridge {
         boolean profile = com.muoniumplayer.render.skija.SkijaHost.isProfiling();
         long tStart = profile ? System.nanoTime() : 0L;
 
+        if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+            WorldLyricsBridge.currentSettings = settings;
+            try {
+                if (settings.huiguang) {
+                    WorldBillboard.prewarmTextures();
+                }
+                if (!WorldBillboard.INSTANCE.begin(proj, view, cam.eyeX(), cam.eyeY(), cam.eyeZ())) {
+                    return false;
+                }
+                try {
+                    return WorldLyricsRenderer.render(WorldLyricsState.get(), cam, settings,
+                            WorldBillboard.INSTANCE, System.nanoTime());
+                } finally {
+                    WorldBillboard.INSTANCE.end();
+                }
+            } finally {
+                WorldLyricsBridge.currentSettings = null;
+                if (profile) {
+                    com.muoniumplayer.render.skija.SkijaHost.recordWorldLyricsNanos(System.nanoTime() - tStart);
+                }
+            }
+        }
+
         // 保存受影响的 GL 3.2 状态，防止污染 Angelica / 原版管线
         int prevProg = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);

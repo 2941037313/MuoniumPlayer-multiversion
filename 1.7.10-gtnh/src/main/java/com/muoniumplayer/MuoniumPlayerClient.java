@@ -316,6 +316,10 @@ public final class MuoniumPlayerClient {
                 && !isHudEditorScreen(open)
                 && !DownloadDynamicIsland.isDownloadActive()
                 && !DownloadDynamicIsland.needsTrackNoticeOverlay()) {
+            SkijaHost.invalidateSdlHudCache();
+            return;
+        }
+        if (open == null && SkijaHost.tryCompositeCachedSdlHud()) {
             return;
         }
         try {

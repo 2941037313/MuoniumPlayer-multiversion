@@ -107,6 +107,10 @@ public class GLStateManagerImpl implements GLStateManager {
     @Override
     public void deleteTexture(int texture) {
         SkijaImages.invalidate(texture);
+        if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+            com.muoniumplayer.render.skija.AngelicaBackendBridge.deleteRasterTexture(texture);
+            return;
+        }
         if (texture > 0) {
             org.lwjgl.opengl.GL11.glDeleteTextures(texture);
         }
@@ -114,6 +118,9 @@ public class GLStateManagerImpl implements GLStateManager {
 
     @Override
     public int generateTexture() {
+        if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+            return com.muoniumplayer.render.skija.AngelicaBackendBridge.genRasterTextureId();
+        }
         return org.lwjgl.opengl.GL11.glGenTextures();
     }
 }

@@ -58,24 +58,31 @@ public final class ScreenCapture {
             int width = mc.displayWidth;
             int height = mc.displayHeight;
             ByteBuffer pixels = BufferUtils.createByteBuffer(width * height * 4);
-            int savedPackAlign = GL11.glGetInteger(GL11.GL_PACK_ALIGNMENT);
-            int savedPackRow = GL11.glGetInteger(GL11.GL_PACK_ROW_LENGTH);
-            int savedPackSkipPx = GL11.glGetInteger(GL11.GL_PACK_SKIP_PIXELS);
-            int savedPackSkipRows = GL11.glGetInteger(GL11.GL_PACK_SKIP_ROWS);
-            int savedPackBuf = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
-            try {
-                if (savedPackBuf != 0) GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, 0);
-                GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
-                GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
-                GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
-            } finally {
-                GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, savedPackAlign);
-                GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, savedPackRow);
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, savedPackSkipPx);
-                GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, savedPackSkipRows);
-                if (savedPackBuf != 0) GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, savedPackBuf);
+            if (com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu()) {
+                if (!com.muoniumplayer.render.skija.AngelicaBackendBridge.readPixelsRgba(0, 0, width, height, pixels)) {
+                    finish(callback, null, "SDL_GPU 抓帧暂不可用");
+                    return;
+                }
+            } else {
+                int savedPackAlign = GL11.glGetInteger(GL11.GL_PACK_ALIGNMENT);
+                int savedPackRow = GL11.glGetInteger(GL11.GL_PACK_ROW_LENGTH);
+                int savedPackSkipPx = GL11.glGetInteger(GL11.GL_PACK_SKIP_PIXELS);
+                int savedPackSkipRows = GL11.glGetInteger(GL11.GL_PACK_SKIP_ROWS);
+                int savedPackBuf = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
+                try {
+                    if (savedPackBuf != 0) GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, 0);
+                    GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
+                    GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
+                    GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
+                    GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
+                    GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
+                } finally {
+                    GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, savedPackAlign);
+                    GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, savedPackRow);
+                    GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, savedPackSkipPx);
+                    GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, savedPackSkipRows);
+                    if (savedPackBuf != 0) GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, savedPackBuf);
+                }
             }
 
             BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);

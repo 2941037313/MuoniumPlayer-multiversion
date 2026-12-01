@@ -1,6 +1,7 @@
 package com.muoniumplayer.compat.mc;
 
 import com.muoniumplayer.core.lyrics3d.LyricGlyphAtlas;
+import com.muoniumplayer.render.skija.AngelicaBackendBridge;
 import me.eigenraven.lwjgl3ify.api.Lwjgl3Aware;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
@@ -34,6 +35,23 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
     /** 刷新本帧所有新上传过字形的图集页 mipmap 链（每页每帧最多生成一次）。 */
     static void flushDirtyMipmaps() {
         if (DIRTY_MIP_PAGES.isEmpty()) {
+            return;
+        }
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            int prevTex = AngelicaBackendBridge.getBoundTexture2D();
+            try {
+                for (int i = 0, n = DIRTY_MIP_PAGES.size(); i < n; i++) {
+                    PageHandle page = DIRTY_MIP_PAGES.get(i);
+                    if (page != null && page.mipDirty && page.texId != 0 && page.mipTop > 0) {
+                        AngelicaBackendBridge.bindTexture2D(page.texId);
+                        AngelicaBackendBridge.generateMipmap2D();
+                        page.mipDirty = false;
+                    }
+                }
+            } finally {
+                DIRTY_MIP_PAGES.clear();
+                AngelicaBackendBridge.bindTexture2D(prevTex);
+            }
             return;
         }
         int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
@@ -98,6 +116,28 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
             this.width = width;
             this.height = height;
 
+            if (AngelicaBackendBridge.isSdlGpu()) {
+                int prevTex = AngelicaBackendBridge.getBoundTexture2D();
+                ByteBuffer zeros = MemoryUtil.memCalloc(width * height * 4);
+                int id = 0;
+                try {
+                    id = AngelicaBackendBridge.genTexture();
+                    AngelicaBackendBridge.bindTexture2D(id);
+                    AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+                    AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+                    AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+                    AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+                    AngelicaBackendBridge.texParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_MAX_LEVEL, 0);
+                    AngelicaBackendBridge.texImage2DRgba(width, height, zeros);
+                } finally {
+                    MemoryUtil.memFree(zeros);
+                    AngelicaBackendBridge.bindTexture2D(prevTex);
+                }
+                this.texId = id;
+                this.mipTop = -1;
+                return;
+            }
+
             int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
             int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
@@ -154,6 +194,26 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
             if (texId == 0 || pixelsArgb.length < w * h) {
                 return;
             }
+            if (AngelicaBackendBridge.isSdlGpu()) {
+                int prevTex = AngelicaBackendBridge.getBoundTexture2D();
+                ByteBuffer buf = ensureUploadScratch(w * h * 4);
+                try {
+                    int count = w * h;
+                    for (int i = 0; i < count; i++) {
+                        int argb = pixelsArgb[i];
+                        buf.put((byte) ((argb >>> 16) & 0xFF));
+                        buf.put((byte) ((argb >>> 8) & 0xFF));
+                        buf.put((byte) (argb & 0xFF));
+                        buf.put((byte) ((argb >>> 24) & 0xFF));
+                    }
+                    buf.flip();
+                    AngelicaBackendBridge.bindTexture2D(texId);
+                    AngelicaBackendBridge.texSubImage2DRgba(x, y, w, h, buf);
+                } finally {
+                    AngelicaBackendBridge.bindTexture2D(prevTex);
+                }
+                return;
+            }
             int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
             int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
@@ -203,7 +263,11 @@ final class LyricGlyphAtlasBridge implements LyricGlyphAtlas.Host {
         void delete() {
             mipDirty = false;
             if (texId != 0) {
-                GL11.glDeleteTextures(texId);
+                if (AngelicaBackendBridge.isSdlGpu()) {
+                    AngelicaBackendBridge.deleteTexture(texId);
+                } else {
+                    GL11.glDeleteTextures(texId);
+                }
                 texId = 0;
             }
         }

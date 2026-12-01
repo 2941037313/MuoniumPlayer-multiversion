@@ -76,7 +76,8 @@ public final class SpeakerRenderBridge {
             if (cam == null || cam.windowWidth() <= 0 || cam.windowHeight() <= 0) {
                 return;
             }
-            if (!ensureGl()) {
+            boolean sdlGpu = com.muoniumplayer.render.skija.AngelicaBackendBridge.isSdlGpu();
+            if (!sdlGpu && !ensureGl()) {
                 return;
             }
 
@@ -84,7 +85,9 @@ public final class SpeakerRenderBridge {
             float[] view = new float[16];
             float[] mvp = new float[16];
             WorldLyricsBridge.buildMatrices(mc, cam, proj, view);
-            WorldBillboard.Mat4.mul(proj, view, mvp);
+            if (!sdlGpu) {
+                WorldBillboard.Mat4.mul(proj, view, mvp);
+            }
 
             int rgb = SpeakerManager.currentStatus() == SpeakerState.Status.ACTIVE ? 0x3CE86A : 0xF0C440;
             float r = ((rgb >>> 16) & 0xFF) / 255f;
@@ -118,6 +121,11 @@ public final class SpeakerRenderBridge {
             addLine(cx - BASE_R, by, cz, cx + BASE_R, by, cz, r, g, b, aBase);
             addLine(cx, by, cz - BASE_R, cx, by, cz + BASE_R, r, g, b, aBase);
             vertBuf.flip();
+
+            if (sdlGpu) {
+                com.muoniumplayer.render.skija.AngelicaBackendBridge.drawWorldLines(proj, view, vertBuf, MAX_VERTS);
+                return;
+            }
 
             int prevProg = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
             int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);

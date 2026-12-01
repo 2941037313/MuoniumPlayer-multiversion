@@ -214,6 +214,42 @@ class GtnhCompatTest {
                         && "()I".equals(ref[2]));
         assertTrue(callsThrottledError, "GlassBackdrop must route glGetError() to RawGL.glGetErrorBackdrop()");
         assertFalse(callsRawUnthrottledError, "GlassBackdrop must not call unthrottled RawGL.glGetError()");
+
+        // Verify SkijaImages has the SDL_GPU/Vulkan ASM bridge hook for raster textures
+        List<String[]> skijaImgRefs = readMethodRefs(readClassResource("com/muoniumplayer/render/skija/SkijaImages.class"));
+        assertTrue(skijaImgRefs.stream().anyMatch(ref ->
+                        "com/muoniumplayer/render/skija/AngelicaBackendBridge".equals(ref[0])
+                                && "isSdlGpu".equals(ref[1]) && "()Z".equals(ref[2])),
+                "SkijaImages.wrap must check AngelicaBackendBridge.isSdlGpu()");
+        assertTrue(skijaImgRefs.stream().anyMatch(ref ->
+                        "com/muoniumplayer/render/skija/AngelicaBackendBridge".equals(ref[0])
+                                && "wrapRasterImage".equals(ref[1])
+                                && "(III)Lio/github/humbleui/skija/Image;".equals(ref[2])),
+                "SkijaImages.wrap must route to AngelicaBackendBridge.wrapRasterImage in SDL_GPU mode");
+    }
+
+    @Test
+    @DisplayName("AngelicaBackendBridge safely falls back without Angelica and manages CPU raster textures")
+    void angelicaBackendBridgeRasterStore() throws Exception {
+        Class<?> bridge = Class.forName("com.muoniumplayer.render.skija.AngelicaBackendBridge");
+        Method isSdlGpu = bridge.getMethod("isSdlGpu");
+        assertFalse((boolean) isSdlGpu.invoke(null), "isSdlGpu() must be false outside Angelica SDL_GPU");
+
+        Method genId = bridge.getMethod("genRasterTextureId");
+        Method bind = bridge.getMethod("bindRasterTexture", int.class, int.class);
+        Method texImgInt = bridge.getMethod("rasterTexImage2D", int.class, int.class, int.class, int.class, int.class, java.nio.IntBuffer.class);
+        Method texSubInt = bridge.getMethod("rasterTexSubImage2D", int.class, int.class, int.class, int.class, int.class, int.class, int.class, java.nio.IntBuffer.class);
+        Method del = bridge.getMethod("deleteRasterTexture", int.class);
+        Method clear = bridge.getMethod("clearRasterImages");
+
+        int id = (int) genId.invoke(null);
+        assertTrue(id >= 100_000);
+        bind.invoke(null, 0x0DE1, id);
+        texImgInt.invoke(null, 0x0DE1, 0, 4, 4, 0x80E1, null);
+        java.nio.IntBuffer row = java.nio.IntBuffer.wrap(new int[] {0xFF112233, 0xFF445566, 0xFF778899, 0xFFAABBCC});
+        texSubInt.invoke(null, 0x0DE1, 0, 0, 1, 4, 1, 0x80E1, row);
+        del.invoke(null, id);
+        clear.invoke(null);
     }
 
     @Test

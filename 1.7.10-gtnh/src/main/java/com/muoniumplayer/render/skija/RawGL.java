@@ -513,6 +513,9 @@ public final class RawGL {
     // ---- GL11 ----
 
     public static int glGetError() {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            return GL_NO_ERROR;
+        }
         try {
             return (int) MH_GL_GET_ERROR.invokeExact();
         } catch (Throwable t) {
@@ -527,6 +530,9 @@ public final class RawGL {
      * 驱动管线同步停顿（可通过 {@code -Dmuonium.skija.strictGlErrors=true} 强制逐帧检查）。
      */
     public static int glGetErrorBackdrop() {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            return GL_NO_ERROR;
+        }
         if (STRICT_GL_ERRORS) {
             return glGetError();
         }

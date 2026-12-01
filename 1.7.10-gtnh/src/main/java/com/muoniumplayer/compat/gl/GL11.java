@@ -1,21 +1,19 @@
 package com.muoniumplayer.compat.gl;
 
+import com.muoniumplayer.render.skija.AngelicaBackendBridge;
 import me.eigenraven.lwjgl3ify.api.Lwjgl3Aware;
 
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 
 /**
- * 纹理上传用的 GL 绑定（GTNH 1.7.10 / LWJGL3 + Angelica 兼容版）。
+ * 纹理上传用的 GL 绑定（GTNH 1.7.10 / LWJGL3 + Angelica OpenGL &amp; SDL_GPU/Vulkan 双后端兼容版）。
  *
- * <p>GTNH 中 Angelica（1.x 与 2.x）在内部缓存了 GL 纹理绑定与像素解包状态。
- * 本类位于 {@code Lwjgl3ify-Aware} JAR 内，直接调用真 LWJGL 3 的 {@code org.lwjgl.opengl.GL11}，
- * 为了避免在 Skija 帧外上传纹理（如封面解码回主线程上传）把 Angelica / 原版的
- * {@code GL_TEXTURE_BINDING_2D} 或 {@code GL_UNPACK_*} 冲掉：
  * <ul>
- *   <li>当 {@code glBindTexture(GL_TEXTURE_2D, tex)} 从外部切到非 0 纹理时记住原绑定，
- *       释放（传 0）时还原回原绑定而不是留 0；</li>
- *   <li>每次 {@code glTexImage2D} / {@code glTexSubImage2D} 保存并还原解包参数与 PBO 绑定。</li>
+ *   <li>OpenGL 后端：直接调用真 LWJGL 3 的 {@code org.lwjgl.opengl.GL11}，并保存/恢复
+ *       {@code GL_TEXTURE_BINDING_2D} 与 {@code GL_UNPACK_*} / PBO，避免污染 Angelica 缓存；</li>
+ *   <li>SDL_GPU（Vulkan / D3D12 / Metal）后端：自动切到 {@link AngelicaBackendBridge} 的纯 Java
+ *       CPU 光栅纹理表，绝不触碰空指针原生 GL 函数，封面/动图/图标由 {@code SkijaImages} 直接采样。</li>
  * </ul>
  */
 @Lwjgl3Aware
@@ -27,6 +25,10 @@ public class GL11 extends org.lwjgl.opengl.GL11 {
     }
 
     public static void glBindTexture(int target, int texture) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            AngelicaBackendBridge.bindRasterTexture(target, texture);
+            return;
+        }
         if (target == org.lwjgl.opengl.GL11.GL_TEXTURE_2D) {
             if (texture != 0) {
                 if (savedTexture2D < 0) {
@@ -45,24 +47,40 @@ public class GL11 extends org.lwjgl.opengl.GL11 {
 
     public static void glDeleteTextures(int texture) {
         com.muoniumplayer.render.skija.SkijaImages.invalidate(texture);
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            AngelicaBackendBridge.deleteRasterTexture(texture);
+            return;
+        }
         if (texture > 0) {
             org.lwjgl.opengl.GL11.glDeleteTextures(texture);
         }
     }
 
     public static int glGenTextures() {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            return AngelicaBackendBridge.genRasterTextureId();
+        }
         return org.lwjgl.opengl.GL11.glGenTextures();
     }
 
     public static void glTexParameteri(int target, int pname, int param) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            return;
+        }
         org.lwjgl.opengl.GL11.glTexParameteri(target, pname, param);
     }
 
     public static void glTexParameterf(int target, int pname, float param) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            return;
+        }
         org.lwjgl.opengl.GL11.glTexParameterf(target, pname, param);
     }
 
     public static void glPixelStorei(int pname, int param) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            return;
+        }
         org.lwjgl.opengl.GL11.glPixelStorei(pname, param);
     }
 
@@ -95,6 +113,10 @@ public class GL11 extends org.lwjgl.opengl.GL11 {
 
     public static void glTexImage2D(int target, int level, int internalFormat, int width, int height,
                                     int border, int format, int type, ByteBuffer pixels) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            AngelicaBackendBridge.rasterTexImage2D(target, level, width, height, format, pixels);
+            return;
+        }
         int[] saved = saveAndResetPixelUnpack();
         try {
             org.lwjgl.opengl.GL11.glTexImage2D(target, level, internalFormat, width, height, border,
@@ -106,6 +128,10 @@ public class GL11 extends org.lwjgl.opengl.GL11 {
 
     public static void glTexImage2D(int target, int level, int internalFormat, int width, int height,
                                     int border, int format, int type, IntBuffer pixels) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            AngelicaBackendBridge.rasterTexImage2D(target, level, width, height, format, pixels);
+            return;
+        }
         int[] saved = saveAndResetPixelUnpack();
         try {
             org.lwjgl.opengl.GL11.glTexImage2D(target, level, internalFormat, width, height, border,
@@ -117,6 +143,10 @@ public class GL11 extends org.lwjgl.opengl.GL11 {
 
     public static void glTexSubImage2D(int target, int level, int xOffset, int yOffset,
                                        int width, int height, int format, int type, ByteBuffer pixels) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            AngelicaBackendBridge.rasterTexSubImage2D(target, level, xOffset, yOffset, width, height, format, pixels);
+            return;
+        }
         int[] saved = saveAndResetPixelUnpack();
         try {
             org.lwjgl.opengl.GL11.glTexSubImage2D(target, level, xOffset, yOffset, width, height,
@@ -128,6 +158,10 @@ public class GL11 extends org.lwjgl.opengl.GL11 {
 
     public static void glTexSubImage2D(int target, int level, int xOffset, int yOffset,
                                        int width, int height, int format, int type, IntBuffer pixels) {
+        if (AngelicaBackendBridge.isSdlGpu()) {
+            AngelicaBackendBridge.rasterTexSubImage2D(target, level, xOffset, yOffset, width, height, format, pixels);
+            return;
+        }
         int[] saved = saveAndResetPixelUnpack();
         try {
             org.lwjgl.opengl.GL11.glTexSubImage2D(target, level, xOffset, yOffset, width, height,

@@ -12,7 +12,7 @@
   - Forge `10.13.4.1614`（Minecraft 1.7.10）
   - `lwjgl3ify`（LWJGL 3 运行时）
   - `UniMixins`
-  - `Angelica` 1.x（Compat Profile）或 2.x（OpenGL Core Profile，已内置 `RawGL` 隔离与 `HUDCaching` 适配）
+  - `Angelica` 1.x（Compat Profile）或 2.x（同时支持 **OpenGL Core Profile** 与 GTNH 2.9.0 正式版 **SDL_GPU / Vulkan** 渲染后端，内置 `RawGL` 隔离、`HUDCaching` 适配与独立 GPU 离屏 Skia 加速）
 - **操作系统**：Windows x64（内置 FFmpeg 精简运行时；首次启动会自动下载 Skija 原生伴生库并提示重启一次）
 
 > 不支持原版 Java 8 / 纯 LWJGL 2 的 1.7.10 客户端。
